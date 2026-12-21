@@ -142,6 +142,26 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(sent_chunks.count(b".\n"), 2)
         channel.shutdown_write.assert_called_once()
 
+    def test_command_error_strips_internal_stage_markers(self):
+        transport = MagicMock()
+        channel = transport.open_session.return_value.__enter__.return_value
+        channel.recv_ready.return_value = False
+        channel.recv_stderr_ready.side_effect = [True, False]
+        channel.recv_stderr.return_value = (
+            b"__MONITOR_fixed_READY\n"
+            b"__MONITOR_fixed_START\n"
+            b"actual remote failure\n"
+            b"__MONITOR_fixed_END:1\n"
+        )
+        channel.exit_status_ready.return_value = True
+        channel.recv_exit_status.return_value = 1
+        with patch.object(npu.uuid, "uuid4", return_value=MagicMock(hex="fixed")):
+            with self.assertRaises(npu.CommandError) as ctx:
+                npu.execute(transport, "false")
+        self.assertEqual(str(ctx.exception), "actual remote failure")
+        self.assertEqual(ctx.exception.stderr, "actual remote failure")
+        self.assertNotIn("__MONITOR_fixed", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
