@@ -2,8 +2,15 @@ import re
 
 
 def summarize(resources):
-    devices = (resources or {}).get("devices", [])
+    data = resources or {}
+    devices = data.get("devices", [])
     if not devices:
+        error_kind = data.get("error_kind")
+        warning = data.get("warning", "")
+        if error_kind == "driver_hang" or ("D 状态" in warning and "npu-smi" in warning):
+            return ("驱动卡死", "—", "—", "—", "—", "—")
+        if error_kind == "npu_error" or warning:
+            return ("采集异常", "—", "—", "—", "—", "—")
         return ("未知", "—", "—", "—", "—", "—")
     occupied = sum(device["occupation"] == "被占用" for device in devices)
     active = sum(device["occupation"] == "有负载，进程未报告" for device in devices)

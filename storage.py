@@ -4,7 +4,32 @@ from ctypes import wintypes
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
+
+ALL_GROUP = "全部机器"
+UNGROUPED_GROUP = "未分组"
+RESERVED_GROUPS = {ALL_GROUP, UNGROUPED_GROUP}
+
+
+def normalize_groups(groups):
+    if groups is None:
+        return []
+    if isinstance(groups, str):
+        raw_items = re.split(r"[,，;；、\n]+", groups)
+    else:
+        raw_items = list(groups)
+    result = []
+    seen = set()
+    for item in raw_items:
+        if not isinstance(item, str):
+            continue
+        name = item.strip()
+        if not name or name in RESERVED_GROUPS or name in seen:
+            continue
+        seen.add(name)
+        result.append(name)
+    return result
 
 
 class Blob(ctypes.Structure):
@@ -36,26 +61,64 @@ def config_path():
     return Path(os.environ["LOCALAPPDATA"]) / "MachineMonitor" / "machines.json"
 
 
+def groups_config_path():
+    return Path(os.environ["LOCALAPPDATA"]) / "MachineMonitor" / "groups.json"
+
+
+def _write_json_atomic(path, payload):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, ensure_ascii=False)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def save_groups(defined_groups, active_group=ALL_GROUP, path=None):
+    path = path or groups_config_path()
+    groups = normalize_groups(defined_groups)
+    active = active_group if isinstance(active_group, str) and active_group.strip() else ALL_GROUP
+    if active not in RESERVED_GROUPS and active not in groups:
+        active = ALL_GROUP
+    _write_json_atomic(path, {"groups": groups, "active_group": active})
+
+
+def load_groups(path=None):
+    path = path or groups_config_path()
+    if not path.exists():
+        return {"groups": [], "active_group": ALL_GROUP}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {"groups": [], "active_group": ALL_GROUP}
+        groups = normalize_groups(data.get("groups", []))
+        active = data.get("active_group", ALL_GROUP)
+        if not isinstance(active, str) or (active not in RESERVED_GROUPS and active not in groups):
+            active = ALL_GROUP
+        return {"groups": groups, "active_group": active}
+    except Exception:
+        return {"groups": [], "active_group": ALL_GROUP}
+
+
 def save(rows, path=None):
     path = path or config_path()
     data = []
     for row in rows:
         item = dict(target=row["target"], key=row["key"], paused=row.get("paused", False), failures=row.get("failures", 0),
                     proc_password_failed=row.get("proc_password_failed", False),
+                    groups=normalize_groups(row.get("groups")),
                     password=base64.b64encode(protect(row["password"].encode())).decode())
+        ssh_key_path = str(row.get("ssh_key_path") or "").strip()
+        if ssh_key_path:
+            item["ssh_key_path"] = ssh_key_path
         if row.get("exclusive"):
             encoded = json.dumps(row["exclusive"], ensure_ascii=False).encode("utf-8")
             item["exclusive"] = base64.b64encode(protect(encoded)).decode()
         data.append(item)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(dir=path.parent)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            json.dump(data, stream, ensure_ascii=False)
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    _write_json_atomic(path, data)
 
 
 def load(path=None):
@@ -71,6 +134,8 @@ def load(path=None):
             raise ValueError("保存的机器信息无效")
         row["target"] = (ip, port, user)
         row["password"] = protect(base64.b64decode(row["password"]), decrypt=True).decode()
+        row["groups"] = normalize_groups(row.get("groups"))
+        row["ssh_key_path"] = str(row.get("ssh_key_path") or "").strip()
         if row.get("exclusive"):
             decoded = protect(base64.b64decode(row["exclusive"]), decrypt=True).decode("utf-8")
             row["exclusive"] = json.loads(decoded)

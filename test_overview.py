@@ -15,9 +15,17 @@ class OverviewTests(unittest.TestCase):
         data["processes"].append(dict(data["processes"][0], device="1"))
         self.assertEqual(summarize(data), ("有进程占用", "1 / 1", "0", "94.0%", "73.1 / 96.0", "1"))
 
-    def test_missing_data_is_unknown(self):
+    def test_missing_data_is_unknown_and_errors_are_labeled(self):
         self.assertEqual(summarize(None)[0], "未知")
         self.assertEqual(summarize({"devices": []})[1], "—")
+        self.assertEqual(
+            summarize({"devices": [], "error_kind": "driver_hang", "warning": "D 状态卡死"})[0],
+            "驱动卡死",
+        )
+        self.assertEqual(
+            summarize({"devices": [], "error_kind": "npu_error", "warning": "dcmi error"})[0],
+            "采集异常",
+        )
 
     def test_unattributed_load_and_partial_metrics(self):
         data = npu.parse(SAMPLE.replace("| 0 | 1431866 | sglangschedul | 1751 |", ""))
@@ -61,11 +69,14 @@ class OverviewTests(unittest.TestCase):
             app.render()
             self.assertEqual(len(app.table.selection()), 3)
             self.assertEqual(str(app.single_buttons[0].cget("state")), "disabled")
-            self.assertEqual(str(app.operation_menu.cget("state")), "normal")
+            self.assertEqual(str(app.operation_popup.entrycget("打开 PowerShell 登录", "state")), "disabled")
+            self.assertEqual(str(app.operation_popup.entrycget("重新连接", "state")), "normal")
             app.new_machine()
             self.assertIsNone(app.editing)
             self.assertEqual([field.get() for field in app.fields], ["", "22", "root", ""])
             app.table.selection_set("1")
+            app.render()
+            self.assertEqual(str(app.operation_popup.entrycget("打开 PowerShell 登录", "state")), "normal")
             app.edit()
             self.assertEqual(app.fields[0].get(), "127.0.0.1")
         finally:
