@@ -94,6 +94,54 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(npu.execute(transport, "example", on_output=progress.append), "done\n")
         self.assertEqual(progress, ["done\n"])
 
+    def test_oversized_command_and_payload_use_mtu_safe_chunked_delivery(self):
+        import shlex
+
+        transport = MagicMock()
+        channel = transport.open_session.return_value.__enter__.return_value
+        sent_chunks = []
+        ack_queue = []
+
+        def fake_sendall(data):
+            sent_chunks.append(data)
+            if data != b".\n":
+                ack_queue.append(b"__MONITOR_fixed_ACK\n")
+
+        channel.sendall.side_effect = fake_sendall
+        channel.recv_stderr_ready.side_effect = lambda: bool(ack_queue)
+        channel.recv_stderr.side_effect = lambda _n: ack_queue.pop(0)
+        channel.recv_ready.side_effect = [True, False]
+        channel.recv.return_value = b"chunked_ok\n"
+        channel.exit_status_ready.return_value = True
+        channel.recv_exit_status.return_value = 0
+
+        big_cmd = "echo ok # " + ("a" * 2000)
+        big_payload = {"secret": "super-secret-value", "blob": "b" * 1500}
+        with patch.object(npu.uuid, "uuid4", return_value=MagicMock(hex="fixed")), \
+                patch.object(npu.time, "sleep"):
+            out = npu.execute(
+                transport,
+                big_cmd,
+                stdin_payload=big_payload,
+                redact_secrets=("super-secret-value",),
+                elevation={"target": ("127.0.0.1", 22, "user"), "password": "pw"},
+            )
+
+        self.assertEqual(out, "chunked_ok\n")
+        wire_cmd = channel.exec_command.call_args.args[0]
+        self.assertTrue(wire_cmd.startswith("sudo -n -- /bin/sh -c "))
+        self.assertLess(len(wire_cmd.encode("utf-8")), npu.MTU_SAFE_CMD_LIMIT)
+        self.assertNotIn("super-secret-value", wire_cmd)
+        # Verify the embedded Python bootstrap compiles cleanly.
+        inner_sh = shlex.split(wire_cmd)[-1]
+        boot_py = shlex.split(inner_sh)[2]
+        compile(boot_py, "<chunk_bootstrap>", "exec")
+        # Every single chunk written over SSH stays strictly below MTU-safe limit.
+        self.assertGreater(len(sent_chunks), 4)
+        self.assertTrue(all(len(piece) <= npu.MTU_CHUNK_SIZE + 2 for piece in sent_chunks))
+        self.assertEqual(sent_chunks.count(b".\n"), 2)
+        channel.shutdown_write.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

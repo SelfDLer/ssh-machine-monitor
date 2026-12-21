@@ -1,8 +1,85 @@
 import io
+import json
 import shlex
+import signal
 import unittest
 from unittest.mock import mock_open, patch
 import actions
+
+
+def _make_stat(pid, comm, state="S", ppid=1, starttime="100"):
+    fields = ["0"] * 20
+    fields[0] = state
+    fields[1] = str(ppid)
+    fields[19] = str(starttime)
+    return f"{pid} ({comm}) " + " ".join(fields)
+
+
+def _run_kill_with_fake_proc(processes, proc_map, grace_seconds=0.05, force=False, escalate=True):
+    """Execute the generated remote kill script against a simulated Linux /proc tree."""
+    script = shlex.split(actions.command("kill", processes, force=force, escalate=escalate, grace_seconds=grace_seconds))[2]
+    live = {pid: dict(info) for pid, info in proc_map.items()}
+    signaled = []
+
+    def fake_listdir(path):
+        if path == "/proc":
+            return [str(pid) for pid in live.keys()]
+        raise FileNotFoundError(path)
+
+    def fake_open(path, mode="r", *args, **kwargs):
+        parts = str(path).split("/")
+        if len(parts) == 4 and parts[1] == "proc" and parts[2].isdigit():
+            pid = int(parts[2])
+            if pid not in live:
+                raise FileNotFoundError(path)
+            info = live[pid]
+            leaf = parts[3]
+            if leaf == "stat":
+                text = _make_stat(pid, info["comm"], info.get("state", "S"), info.get("ppid", 1), info["starttime"])
+                return io.StringIO(text)
+            if leaf == "cmdline":
+                raw = info.get("cmdline", "").replace(" ", "\x00").encode("utf-8")
+                return io.BytesIO(raw) if "b" in mode else io.StringIO(info.get("cmdline", ""))
+            if leaf == "status":
+                uid = info.get("uid", 0)
+                nspid = info.get("nspid", str(pid))
+                return io.StringIO(f"Name:\t{info['comm']}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nNSpid:\t{nspid}\n")
+        raise FileNotFoundError(path)
+
+    def fake_readlink(path):
+        parts = str(path).split("/")
+        if len(parts) >= 4 and parts[1] == "proc" and parts[2].isdigit():
+            pid = int(parts[2])
+            if pid not in live:
+                raise FileNotFoundError(path)
+            info = live[pid]
+            if parts[3] == "cwd":
+                return info.get("cwd", "/work")
+            if len(parts) == 5 and parts[3] == "ns" and parts[4] == "pid":
+                return info.get("ns_pid", "pid:[4026531836]")
+        raise FileNotFoundError(path)
+
+    def fake_kill(pid, sig):
+        if pid not in live:
+            raise ProcessLookupError(pid)
+        signaled.append((pid, sig))
+        info = live[pid]
+        if info.get("state") == "D":
+            return  # D-state ignores all signals.
+        if sig == signal.SIGTERM and info.get("ignore_sigterm"):
+            return  # Stubborn process survives SIGTERM until SIGKILL.
+        live.pop(pid, None)
+
+    buf = io.StringIO()
+    with patch("os.listdir", side_effect=fake_listdir), \
+            patch("builtins.open", side_effect=fake_open), \
+            patch("os.readlink", side_effect=fake_readlink), \
+            patch("os.kill", side_effect=fake_kill), \
+            patch("os.getpid", return_value=99999), \
+            patch("time.sleep"), \
+            patch("sys.stdout", buf):
+        exec(script, {})
+    return json.loads(buf.getvalue()), signaled, live
 
 
 class ActionTests(unittest.TestCase):
@@ -19,7 +96,7 @@ class ActionTests(unittest.TestCase):
                          ["printf", "%s\\n", message, "|", "wall"])
 
     def test_changed_identity_never_signaled(self):
-        script = shlex.split(actions.command("kill", [{"pid": 123, "starttime": "456"}]))[2]
+        script = shlex.split(actions.command("kill", [{"pid": 123, "starttime": "456"}], grace_seconds=0))[2]
         stat = "123 (process) " + " ".join(["0"] * 19 + ["999"])
         with patch("os.pidfd_open", create=True, return_value=5), patch("os.close"), \
                 patch("builtins.open", mock_open(read_data=stat)), \
@@ -28,8 +105,8 @@ class ActionTests(unittest.TestCase):
             exec(script, {})
         send.assert_not_called()
 
-    def test_matching_identity_signaled(self):
-        script = shlex.split(actions.command("kill", [{"pid": 123, "starttime": "456"}]))[2]
+    def test_matching_identity_signaled_with_pidfd(self):
+        script = shlex.split(actions.command("kill", [{"pid": 123, "starttime": "456"}], escalate=False, grace_seconds=0))[2]
         stat = "123 (process) " + " ".join(["0"] * 19 + ["456"])
         with patch("os.pidfd_open", create=True, return_value=5), patch("os.close"), \
                 patch("builtins.open", mock_open(read_data=stat)), \
@@ -37,6 +114,79 @@ class ActionTests(unittest.TestCase):
                 patch("sys.stdout", new_callable=io.StringIO):
             exec(script, {})
         send.assert_called_once()
+
+    def test_torchrun_tree_kills_launcher_first_escalates_sigkill_and_protects_system(self):
+        proc_map = {
+            1: {"comm": "systemd", "ppid": 0, "starttime": "1", "cmdline": "/sbin/init"},
+            10: {"comm": "sshd", "ppid": 1, "starttime": "10", "cmdline": "/usr/sbin/sshd -D"},
+            20: {"comm": "bash", "ppid": 10, "starttime": "20", "cmdline": "-bash"},
+            30: {"comm": "torchrun", "ppid": 20, "starttime": "30", "cmdline": "python3 /usr/bin/torchrun --nproc_per_node=2 train.py", "cwd": "/work/sft"},
+            31: {"comm": "python3", "ppid": 30, "starttime": "31", "cmdline": "python3 train.py", "cwd": "/work/sft", "ignore_sigterm": True},
+            32: {"comm": "python3", "ppid": 31, "starttime": "32", "cmdline": "python3 dataloader", "cwd": "/work/sft"},
+            40: {"comm": "slogd", "ppid": 1, "starttime": "40", "cmdline": "/usr/local/Ascend/driver/slogd"},
+            50: {"comm": "python3", "ppid": 1, "starttime": "50", "cmdline": "python3 /usr/bin/firewalld"},
+        }
+        res, signaled, live = _run_kill_with_fake_proc(
+            [{"pid": 31, "starttime": "31"}, {"pid": 999, "starttime": None}],
+            proc_map,
+        )
+        # Launcher (30) must be signaled BEFORE NPU worker (31) and DataLoader child (32).
+        first_order = [pid for pid, sig in signaled if sig == signal.SIGTERM]
+        self.assertEqual(first_order, [30, 31, 32])
+        # Worker 31 ignored SIGTERM -> must be automatically escalated to SIGKILL (9).
+        sigkill_pids = [pid for pid, sig in signaled if sig == getattr(signal, "SIGKILL", 9)]
+        self.assertEqual(sigkill_pids, [31])
+        # System processes, shell, Ascend daemon, and unrelated python firewalld remain completely untouched.
+        for protected_pid in (1, 10, 20, 40, 50):
+            self.assertIn(protected_pid, live)
+        for killed_pid in (30, 31, 32):
+            self.assertNotIn(killed_pid, live)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["summary"]["exited_sigterm"], 2)
+        self.assertEqual(res["summary"]["exited_sigkill"], 1)
+        self.assertEqual(res["summary"]["skipped_invalid"], 1)
+        summary_text, _ = actions.format_kill_result(json.dumps(res, ensure_ascii=False))
+        self.assertIn("已彻底停止 3 个进程", summary_text)
+        self.assertIn("自动强杀 1", summary_text)
+
+    def test_ray_session_isolated_and_supervisord_and_container_boundaries_protected(self):
+        sess_a = "session_2026-12-20_01-00-00_111111_100"
+        sess_b = "session_2026-12-20_02-00-00_222222_200"
+        proc_map = {
+            1: {"comm": "systemd", "ppid": 0, "starttime": "1", "cmdline": "/sbin/init", "ns_pid": "pid:[1]"},
+            # Host containerd-shim and Container A (ns_pid = pid:[100])
+            100: {"comm": "containerd-shim", "ppid": 1, "starttime": "100", "cmdline": "containerd-shim-runc-v2", "ns_pid": "pid:[1]"},
+            101: {"comm": "python3", "ppid": 100, "starttime": "101", "cmdline": "python3 /usr/bin/supervisord", "ns_pid": "pid:[100]", "nspid": "101 1"},
+            102: {"comm": "raylet", "ppid": 101, "starttime": "102", "cmdline": f"/ray/raylet --session_name={sess_a}", "ns_pid": "pid:[100]", "nspid": "102 15"},
+            103: {"comm": "gcs_server", "ppid": 101, "starttime": "103", "cmdline": f"/ray/gcs_server --session-name={sess_a}", "ns_pid": "pid:[100]", "nspid": "103 16"},
+            104: {"comm": "ray::WorkerDict", "ppid": 102, "starttime": "104", "cmdline": "ray::WorkerDict", "ns_pid": "pid:[100]", "nspid": "104 20"},
+            105: {"comm": "nginx", "ppid": 101, "starttime": "105", "cmdline": "nginx: master process", "ns_pid": "pid:[100]", "nspid": "105 25"},
+            # Separate Ray cluster in Container B (must NEVER be touched!)
+            202: {"comm": "raylet", "ppid": 1, "starttime": "202", "cmdline": f"/ray/raylet --session_name={sess_b}", "ns_pid": "pid:[200]", "nspid": "202 10"},
+            203: {"comm": "ray::Worker", "ppid": 202, "starttime": "203", "cmdline": "ray::Worker", "ns_pid": "pid:[200]", "nspid": "203 11"},
+        }
+        res, _signaled, live = _run_kill_with_fake_proc([{"pid": 104, "starttime": "104"}], proc_map)
+        # All of Ray session A (raylet + gcs_server + worker) must be terminated.
+        for pid in (102, 103, 104):
+            self.assertNotIn(pid, live)
+        # containerd-shim, supervisord (container PID 1), sibling nginx, and Container B's Ray MUST remain untouched!
+        for pid in (1, 100, 101, 105, 202, 203):
+            self.assertIn(pid, live)
+        self.assertTrue(res["ok"])
+
+    def test_d_state_process_is_explicitly_reported(self):
+        proc_map = {
+            1: {"comm": "systemd", "ppid": 0, "starttime": "1", "cmdline": "/sbin/init"},
+            500: {"comm": "python3", "state": "D", "ppid": 1, "starttime": "500", "cmdline": "python3 train.py"},
+        }
+        res, _signaled, live = _run_kill_with_fake_proc([{"pid": 500, "starttime": "500"}], proc_map)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["summary"]["d_state"], 1)
+        self.assertEqual(res["d_state_pids"], [500])
+        self.assertIn(500, live)
+        summary_text, _ = actions.format_kill_result(json.dumps(res, ensure_ascii=False))
+        self.assertIn("内核 D 状态无法终止", summary_text)
+        self.assertIn("500", summary_text)
 
 
 if __name__ == "__main__":
