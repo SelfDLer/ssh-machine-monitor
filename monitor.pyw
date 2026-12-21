@@ -190,6 +190,7 @@ class Monitor:
         self._update_sort_headings()
         self.table.configure(selectmode="extended")
         self._drag_anchor = None
+        self._drag_from_empty = False
         self._drag_start_y = 0
         self._drag_active = False
         self._drag_ctrl = False
@@ -474,42 +475,97 @@ class Monitor:
 
     def _on_table_b1_press(self, event):
         self._drag_anchor = None
+        self._drag_from_empty = False
         self._drag_active = False
         self._drag_ctrl = False
         self._drag_base_selection = ()
         region = self.table.identify_region(event.x, event.y)
-        row_id = self.table.identify_row(event.y)
-        if region not in ("cell", "tree") or not row_id:
+        if region in ("heading", "separator"):
             return None
         if event.state & 0x0001:
             return None
-        self._drag_anchor = row_id
+        row_id = self.table.identify_row(event.y)
         self._drag_start_y = event.y
         self._drag_ctrl = bool(event.state & 0x0004)
         self._drag_base_selection = tuple(self.table.selection()) if self._drag_ctrl else ()
-        return None
+        if region in ("cell", "tree") and row_id:
+            self._drag_anchor = row_id
+            return None
+        # Clicked empty space inside the table body: clear selection (unless Ctrl held) and allow drag-select from here.
+        self._drag_from_empty = True
+        if not self._drag_ctrl and self.table.selection():
+            self.table.selection_remove(*self.table.selection())
+            self.table.focus("")
+            self.render()
+        return "break"
+
+    def _rows_overlapping_band(self, y_lo, y_hi):
+        overlapping = []
+        for cid in self.table.get_children():
+            box = self.table.bbox(cid)
+            if not box:
+                continue
+            row_top = box[1]
+            row_bottom = box[1] + box[3]
+            if row_bottom >= y_lo and row_top <= y_hi:
+                overlapping.append(cid)
+        return overlapping
 
     def _on_table_b1_drag(self, event):
-        if not self._drag_anchor:
+        if not self._drag_anchor and not self._drag_from_empty:
             return None
         children = self.table.get_children()
-        if not children or self._drag_anchor not in children:
+        if not children:
             return None
-        row_id = self.table.identify_row(event.y)
-        if not row_id:
-            height = self.table.winfo_height()
-            if event.y < 28:
-                self.table.yview_scroll(-1, "units")
-                row_id = self.table.identify_row(30) or children[0]
-            elif height > 0 and event.y >= height - 4:
-                self.table.yview_scroll(1, "units")
-                row_id = self.table.identify_row(max(30, height - 10)) or children[-1]
-            else:
-                return "break" if self._drag_active else None
-        if not self._drag_active:
-            if row_id == self._drag_anchor and abs(event.y - self._drag_start_y) < 6:
-                return None
+
+        if self._drag_from_empty:
+            if abs(event.y - self._drag_start_y) < 4 and not self._drag_active:
+                return "break"
             self._drag_active = True
+            row_id = self.table.identify_row(event.y)
+            y_lo = min(self._drag_start_y, event.y)
+            y_hi = max(self._drag_start_y, event.y)
+            overlapping = self._rows_overlapping_band(y_lo, y_hi)
+            if self._drag_anchor is None:
+                if overlapping:
+                    self._drag_anchor = overlapping[-1] if event.y <= self._drag_start_y else overlapping[0]
+                elif row_id:
+                    self._drag_anchor = row_id
+            if not row_id:
+                height = self.table.winfo_height()
+                if event.y < 28:
+                    self.table.yview_scroll(-1, "units")
+                    row_id = self.table.identify_row(30) or children[0]
+                elif height > 0 and event.y >= height - 4 and self._drag_anchor is not None and event.y > self._drag_start_y:
+                    self.table.yview_scroll(1, "units")
+                    row_id = self.table.identify_row(max(30, height - 10)) or children[-1]
+                elif not overlapping:
+                    if tuple(self.table.selection()) != self._drag_base_selection:
+                        self.table.selection_set(self._drag_base_selection)
+                    return "break"
+                else:
+                    row_id = overlapping[0] if event.y <= self._drag_start_y else overlapping[-1]
+            if not self._drag_anchor or self._drag_anchor not in children or not row_id or row_id not in children:
+                return "break"
+        else:
+            if self._drag_anchor not in children:
+                return None
+            row_id = self.table.identify_row(event.y)
+            if not row_id:
+                height = self.table.winfo_height()
+                if event.y < 28:
+                    self.table.yview_scroll(-1, "units")
+                    row_id = self.table.identify_row(30) or children[0]
+                elif height > 0 and event.y >= height - 4:
+                    self.table.yview_scroll(1, "units")
+                    row_id = self.table.identify_row(max(30, height - 10)) or children[-1]
+                else:
+                    return "break" if self._drag_active else None
+            if not self._drag_active:
+                if row_id == self._drag_anchor and abs(event.y - self._drag_start_y) < 6:
+                    return None
+                self._drag_active = True
+
         anchor_idx = children.index(self._drag_anchor)
         target_idx = children.index(row_id)
         lo, hi = (anchor_idx, target_idx) if anchor_idx <= target_idx else (target_idx, anchor_idx)
@@ -532,6 +588,7 @@ class Monitor:
 
     def _on_table_b1_release(self, event):
         self._drag_anchor = None
+        self._drag_from_empty = False
         self._drag_active = False
         self._drag_ctrl = False
         self._drag_base_selection = ()
@@ -3198,6 +3255,7 @@ class Monitor:
                 button.configure(state=target_state)
         self.refresh_overview()
         if not selected:
+            self.active_machine = None
             self.hide_process_details(clear_selection=False)
             self.selection_title.configure(text="选择机器查看资源")
             self.resource_status.configure(text="")

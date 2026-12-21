@@ -184,6 +184,26 @@ class GroupMonitorTests(unittest.TestCase):
                     patch.object(app.table, "identify_row", return_value=""):
                 app._on_table_b1_press(types.SimpleNamespace(x=20, y=5, state=0))
                 self.assertIsNone(app._drag_anchor)
+                self.assertFalse(app._drag_from_empty)
+
+            # Clicking empty space clears selection and allows dragging upward from empty space into rows
+            boxes = {"1": (0, 30, 400, 30), "2": (0, 60, 400, 30), "3": (0, 90, 400, 30), "4": (0, 120, 400, 30), "5": (0, 150, 400, 30)}
+            with patch.object(app.table, "identify_region", return_value="nothing"), \
+                    patch.object(app.table, "identify_row", side_effect=lambda y: row_map.get(y, "")), \
+                    patch.object(app.table, "bbox", side_effect=lambda cid: boxes.get(cid, "")):
+                app._on_table_b1_press(types.SimpleNamespace(x=20, y=220, state=0))
+                self.assertEqual(app.table.selection(), ())
+                self.assertTrue(app._drag_from_empty)
+                self.assertIsNone(app.active_machine)
+
+                # Drag upward into row 4 (y=100) -> selects rows 4 and 5 cleanly
+                app._on_table_b1_drag(types.SimpleNamespace(x=20, y=100, state=0))
+                self.assertEqual(app.table.selection(), ("4", "5"))
+
+                # Drag back down into empty area (y=210) -> clears selection again
+                app._on_table_b1_drag(types.SimpleNamespace(x=20, y=210, state=0))
+                self.assertEqual(app.table.selection(), ())
+                app._on_table_b1_release(types.SimpleNamespace(x=20, y=210, state=0))
         finally:
             root.destroy()
             gc.collect()
