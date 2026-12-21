@@ -514,16 +514,21 @@ def format_kill_result(raw_output):
 
 def run(row, remote_command, kind=None, on_output=None):
     ip, port, user = row["target"]
-    with socket.create_connection((ip, port), timeout=5) as sock:
+    with socket.create_connection((ip, port), timeout=8) as sock:
         with paramiko.Transport(sock) as transport:
-            transport.auth_timeout = 5
-            transport.banner_timeout = 5
-            transport.start_client(timeout=7)
+            transport.auth_timeout = 30
+            transport.banner_timeout = 15
+            transport.start_client(timeout=15)
             key = transport.get_remote_server_key()
             actual = "SHA256:" + base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip("=")
             if not row.get("key") or actual != row["key"]:
                 raise RuntimeError("主机指纹未确认或已改变")
-            exclusive.authenticate_transport(transport, user, row["password"], row=row)
+            try:
+                exclusive.authenticate_transport(transport, user, row["password"], row=row)
+            except paramiko.AuthenticationException as exc:
+                if exclusive._is_auth_timeout_error(exc):
+                    raise TimeoutError("SSH 认证响应超时（服务器高负载或 PAM 响应缓慢，非密码错误）") from exc
+                raise
             if not transport.is_authenticated():
                 raise RuntimeError("认证失败")
             label = {"cache": "host 页缓存清理", "wall": "wall 通知", "kill": "结束进程"}.get(kind, "远程命令")

@@ -304,34 +304,46 @@ class Monitor:
         key_row.grid(row=4, column=1, sticky="ew", pady=(8, 4))
         self.ssh_key_var = tk.StringVar(value="")
         self._entry_key_display_map = {}
+        self._entry_last_resolved_key = ""
+        self._entry_is_locked = False
+        self._entry_suppress_auto_check = False
         self.ssh_key_combo = ttk.Combobox(key_row, textvariable=self.ssh_key_var, width=22)
         self.ssh_key_combo.pack(side="left", fill="x", expand=True)
         ttk.Button(key_row, text="浏览…", command=self._browse_entry_ssh_key).pack(side="left", padx=(6, 0))
         self.detect_key_btn = ttk.Button(key_row, text="检测可用", command=self._detect_entry_ssh_keys)
         self.detect_key_btn.pack(side="left", padx=(6, 0))
+        self.auto_push_key_var = tk.BooleanVar(value=False)
+        self.auto_push_key_check = ttk.Checkbutton(
+            form,
+            text="首次连接先用密码登录，自动追加公钥到远端（去重、不覆盖他人）",
+            variable=self.auto_push_key_var,
+            state="disabled",
+        )
+        self.auto_push_key_check.grid(row=5, column=1, sticky="w", pady=(0, 2))
+        self.ssh_key_var.trace_add("write", self._on_entry_ssh_key_changed)
         self.entry_key_status = ttk.Label(
             form,
-            text="留空仅用密码；指定后监控与 PowerShell 均优先免密（独占锁定时仍用独占密钥）",
+            text="留空仅用密码；指定私钥后首次密码登录会自动追加公钥，后续优先免密（独占锁定时仍用独占密钥）",
             style="Summary.TLabel",
-            wraplength=380,
+            wraplength=400,
         )
-        self.entry_key_status.grid(row=5, column=1, sticky="w", pady=(0, 4))
-        ttk.Label(form, text="所属分组").grid(row=6, column=0, sticky="w", padx=(0, 14), pady=(8, 4))
+        self.entry_key_status.grid(row=6, column=1, sticky="w", pady=(0, 4))
+        ttk.Label(form, text="所属分组").grid(row=7, column=0, sticky="w", padx=(0, 14), pady=(8, 4))
         self.groups_entry = ttk.Entry(form, width=28)
         self.groups_entry.bind("<Return>", lambda _e: self.add())
-        self.groups_entry.grid(row=6, column=1, sticky="ew", pady=(8, 4))
+        self.groups_entry.grid(row=7, column=1, sticky="ew", pady=(8, 4))
         ttk.Label(form, text="多个分组用逗号分隔（可同时属于多个组），留空为未分组", style="Summary.TLabel").grid(
-            row=7, column=1, sticky="w", pady=(0, 4)
+            row=8, column=1, sticky="w", pady=(0, 4)
         )
         self.entry_group_chips = ttk.Frame(form)
-        self.entry_group_chips.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        self.entry_group_chips.grid(row=9, column=0, columnspan=2, sticky="ew", pady=(0, 6))
         self.edit_lock_hint = ttk.Label(form, text="", foreground="#b91c1c", wraplength=460)
-        self.edit_lock_hint.grid(row=9, column=0, columnspan=2, sticky="w", pady=(0, 4))
+        self.edit_lock_hint.grid(row=10, column=0, columnspan=2, sticky="w", pady=(0, 4))
         btn_row = ttk.Frame(form)
-        btn_row.grid(row=10, column=0, columnspan=2, sticky="ew", pady=(10, 8))
+        btn_row.grid(row=11, column=0, columnspan=2, sticky="ew", pady=(10, 8))
         ttk.Button(btn_row, text="取消", command=self.entry_window.withdraw).pack(side="left")
         ttk.Button(btn_row, text="保存并连接", style="Primary.TButton", command=self.add).pack(side="right")
-        ttk.Label(form, text="密码使用当前 Windows 账户加密保存", style="Summary.TLabel").grid(row=11, columnspan=2, pady=(2, 0))
+        ttk.Label(form, text="密码使用当前 Windows 账户加密保存", style="Summary.TLabel").grid(row=12, columnspan=2, pady=(2, 0))
         self.targets = {}
         self.events = queue.Queue()
         self._auto_restore_queue = queue.Queue()
@@ -1146,6 +1158,8 @@ class Monitor:
             row["paused"] = False
             row["single_retry"] = True
             row["npu_timeouts"] = 0
+            row["ssh_key_rejected"] = False
+            row["key_status_note"] = ""
             row["due"] = 0
             row["connection_status"] = "正在重新连接（单次）"
             row["resource_status"] = "正在发起单次重新连接…"
@@ -1491,6 +1505,8 @@ class Monitor:
                     row["exclusive"] = None
                     row["failures"] = 0
                     row["paused"] = False
+                    row["ssh_key_rejected"] = False
+                    row["key_status_note"] = ""
                     row["proc_password_failed"] = False
                     row["proc_password_blocked"].clear()
                     row.pop("auto_restore_missed", None)
@@ -2074,6 +2090,11 @@ class Monitor:
                     row = self.targets.get(ident)
                     if row is not None:
                         changed = False
+                        row["ssh_key_rejected"] = False
+                        row["key_status_note"] = ""
+                        if row.get("auto_push_ssh_key"):
+                            row["auto_push_ssh_key"] = False
+                            changed = True
                         if bind_priv:
                             row["ssh_key_path"] = bind_priv
                             changed = True
@@ -2084,9 +2105,9 @@ class Monitor:
                                 append_log(f"{row['target'][0]}:{row['target'][1]}  原绑定的本地私钥已从远端移除，已自动取消绑定")
                                 changed = True
                         if changed:
-                            if not row.get("paused") and self.is_in_active_group(row):
-                                row["due"] = 0
                             self.persist()
+                        if not row.get("paused") and self.is_in_active_group(row):
+                            row["due"] = 0
                 elif kind == "done":
                     _, ok_count, total_count, generated_note = item
                     self.action_busy = False
@@ -2640,6 +2661,8 @@ class Monitor:
                         row["exclusive"] = record
                         row["failures"] = 0
                         row["paused"] = False
+                        row["ssh_key_rejected"] = False
+                        row["key_status_note"] = ""
                         row["proc_password_failed"] = False
                         row["proc_password_blocked"].clear()
                         row["due"] = 0
@@ -2889,6 +2912,8 @@ class Monitor:
                         row["exclusive"] = None
                         row["failures"] = 0
                         row["paused"] = False
+                        row["ssh_key_rejected"] = False
+                        row["key_status_note"] = ""
                         row["proc_password_failed"] = False
                         row["proc_password_blocked"].clear()
                         row.pop("auto_restore_missed", None)
@@ -3347,6 +3372,14 @@ class Monitor:
         row.setdefault("paused", False)
         row.setdefault("exclusive", None)
         row["ssh_key_path"] = str(row.get("ssh_key_path") or "").strip()
+        row["auto_push_ssh_key"] = (
+            bool(row.get("auto_push_ssh_key", False))
+            if (row["ssh_key_path"] and not row.get("exclusive"))
+            else False
+        )
+        row["ssh_key_rejected"] = False
+        row.setdefault("key_status_note", "")
+        row.setdefault("last_auth_method", "")
         row["groups"] = storage.normalize_groups(row.get("groups"))
         for g in row["groups"]:
             if g not in self.defined_groups:
@@ -3410,6 +3443,18 @@ class Monitor:
         if raw in self._entry_key_display_map:
             return self._entry_key_display_map[raw]
         return raw
+
+    def _on_entry_ssh_key_changed(self, *_args):
+        resolved = self._resolve_entry_ssh_key_path()
+        prev = getattr(self, "_entry_last_resolved_key", "")
+        self._entry_last_resolved_key = resolved
+        if not resolved or getattr(self, "_entry_is_locked", False):
+            self.auto_push_key_check.configure(state="disabled")
+            self.auto_push_key_var.set(False)
+            return
+        self.auto_push_key_check.configure(state="normal")
+        if resolved != prev and not getattr(self, "_entry_suppress_auto_check", False):
+            self.auto_push_key_var.set(True)
 
     def _browse_entry_ssh_key(self):
         initial_dir = str(ssh_keys.default_ssh_dir()) if ssh_keys.default_ssh_dir().is_dir() else str(Path.home())
@@ -3476,9 +3521,15 @@ class Monitor:
             if not sel:
                 return
             picked = matches[int(sel[0])]
-            self._refresh_entry_ssh_key_options(picked["private_key_path"])
+            self._entry_suppress_auto_check = True
+            try:
+                self._refresh_entry_ssh_key_options(picked["private_key_path"])
+                self.auto_push_key_var.set(False)
+            finally:
+                self._entry_suppress_auto_check = False
+            self._on_entry_ssh_key_changed()
             self.entry_key_status.configure(
-                text=f"已绑定可用私钥：{picked['name']}（远端第 {picked['line_no']} 行）",
+                text=f"已绑定可用私钥：{picked['name']}（远端第 {picked['line_no']} 行，无需重复推送）",
                 foreground="#147861",
             )
             picker.destroy()
@@ -3553,9 +3604,15 @@ class Monitor:
                 )
             elif len(matches) == 1:
                 m = matches[0]
-                self._refresh_entry_ssh_key_options(m["private_key_path"])
+                self._entry_suppress_auto_check = True
+                try:
+                    self._refresh_entry_ssh_key_options(m["private_key_path"])
+                    self.auto_push_key_var.set(False)
+                finally:
+                    self._entry_suppress_auto_check = False
+                self._on_entry_ssh_key_changed()
                 self.entry_key_status.configure(
-                    text=f"已自动识别并选中：{m['name']}（远端第 {m['line_no']} 行 · {m['fingerprint'][:20]}…）",
+                    text=f"已自动识别并选中：{m['name']}（远端第 {m['line_no']} 行 · {m['fingerprint'][:20]}…，无需重复推送）",
                     foreground="#147861",
                 )
             else:
@@ -3573,9 +3630,17 @@ class Monitor:
         for entry, value in zip(self.fields, ("", "22", "root", "")):
             entry.delete(0, tk.END)
             entry.insert(0, value)
-        self._refresh_entry_ssh_key_options("")
+        self._entry_is_locked = False
+        self._entry_last_resolved_key = ""
+        self._entry_suppress_auto_check = True
+        try:
+            self._refresh_entry_ssh_key_options("")
+            self.auto_push_key_var.set(False)
+        finally:
+            self._entry_suppress_auto_check = False
+        self._on_entry_ssh_key_changed()
         self.entry_key_status.configure(
-            text="留空仅用密码；指定后监控与 PowerShell 均优先免密（独占锁定时仍用独占密钥）",
+            text="留空仅用密码；指定私钥后首次密码登录会自动追加公钥，后续优先免密（独占锁定时仍用独占密钥）",
             foreground="#526b85",
         )
         self.groups_entry.delete(0, tk.END)
@@ -3583,7 +3648,7 @@ class Monitor:
             self.groups_entry.insert(0, self.active_group)
         self.edit_lock_hint.configure(text="")
         self._refresh_entry_group_chips()
-        self.center_window(self.entry_window, 560, 480, parent=self.root, fit_content=True)
+        self.center_window(self.entry_window, 560, 500, parent=self.root, fit_content=True)
         self.entry_window.deiconify()
         self.entry_window.lift()
         self.fields[0].focus_set()
@@ -3597,9 +3662,18 @@ class Monitor:
         for field, value in zip(self.fields, (*row["target"], row["password"])):
             field.delete(0, tk.END)
             field.insert(0, value)
-        self._refresh_entry_ssh_key_options(row.get("ssh_key_path", ""))
+        self._entry_is_locked = bool(row.get("exclusive"))
+        self._entry_suppress_auto_check = True
+        try:
+            self._refresh_entry_ssh_key_options(row.get("ssh_key_path", ""))
+            self.auto_push_key_var.set(
+                bool(row.get("auto_push_ssh_key", False)) and not self._entry_is_locked
+            )
+        finally:
+            self._entry_suppress_auto_check = False
+        self._on_entry_ssh_key_changed()
         self.entry_key_status.configure(
-            text="留空仅用密码；指定后监控与 PowerShell 均优先免密（独占锁定时仍用独占密钥）",
+            text="留空仅用密码；指定私钥后首次密码登录会自动追加公钥，后续优先免密（独占锁定时仍用独占密钥）",
             foreground="#526b85",
         )
         self.groups_entry.delete(0, tk.END)
@@ -3608,7 +3682,7 @@ class Monitor:
             text="当前机器处于独占锁定状态：不可修改 IP 或用户名（以免本地原始备份失效）。" if row.get("exclusive") else ""
         )
         self._refresh_entry_group_chips()
-        self.center_window(self.entry_window, 560, 480, parent=self.root, fit_content=True)
+        self.center_window(self.entry_window, 560, 500, parent=self.root, fit_content=True)
         self.entry_window.deiconify()
         self.entry_window.lift()
         self.fields[0].focus_set()
@@ -3618,17 +3692,28 @@ class Monitor:
             return
         row = self.targets[self.table.selection()[0]]
         lines = [row.get("connection_status", "等待连接")]
+        auth_method = row.get("last_auth_method")
+        if auth_method == "publickey":
+            lines.append("\n最近登录认证：SSH 私钥免密登录")
+        elif auth_method == "password":
+            lines.append("\n最近登录认证：密码登录")
         cfg_key = row.get("ssh_key_path", "")
         active_key = self.row_ssh_key_path(row, require_exists=False)
         if row.get("exclusive") and active_key:
-            lines.append(f"\n当前生效密钥（独占模式）：{active_key}")
+            lines.append(f"当前生效密钥（独占模式）：{active_key}")
             if cfg_key and cfg_key != active_key:
                 lines.append(f"常规配置私钥（恢复后生效）：{cfg_key}")
         elif cfg_key:
             exists_note = "" if os.path.isfile(cfg_key) else "（文件不存在，当前回退密码登录）"
-            lines.append(f"\n配置私钥：{cfg_key}{exists_note}")
+            lines.append(f"配置私钥：{cfg_key}{exists_note}")
+            if row.get("auto_push_ssh_key"):
+                lines.append("公钥状态：待首次密码登录后自动将对应公钥追加到远端")
+            elif row.get("key_status_note"):
+                lines.append(f"公钥状态：{row['key_status_note']}")
+            elif row.get("ssh_key_rejected"):
+                lines.append("公钥状态：远端未接受该私钥，已回退密码登录（可右键「管理 / 推送公钥…」推送）")
         else:
-            lines.append("\n认证方式：密码登录（未绑定本地私钥）")
+            lines.append("认证配置：仅密码登录（未绑定本地私钥）")
         lines.append(f"登录命令：{self._format_ssh_command(row['target'], self.row_ssh_key_path(row, require_exists=True))}")
         messagebox.showinfo("连接诊断", "\n".join(lines))
 
@@ -3677,6 +3762,7 @@ class Monitor:
                 self.table.delete(ident)
         self.editing = None
         self.fields[3].delete(0, tk.END)
+        auto_push_ssh_key = bool(ssh_key_path and self.auto_push_key_var.get() and not preserved_exclusive)
         self.insert(dict(
             target=target,
             password=password,
@@ -3685,6 +3771,7 @@ class Monitor:
             exclusive=preserved_exclusive,
             groups=groups,
             ssh_key_path=ssh_key_path,
+            auto_push_ssh_key=auto_push_ssh_key,
         ))
         self.persist()
         self.entry_window.withdraw()
@@ -3705,24 +3792,57 @@ class Monitor:
         ip, port, user = target
         status, key, pause = "连接成功", None, False
         resources, resource_status = None, "等待采集"
+        probe_row = dict(elevation) if elevation is not None else None
+        was_key_rejected = bool((elevation or {}).get("ssh_key_rejected"))
+        probe_meta = {}
         try:
-            with socket.create_connection((ip, port), timeout=5) as sock:
+            with socket.create_connection((ip, port), timeout=8) as sock:
                 with paramiko.Transport(sock) as transport:
-                    transport.auth_timeout = 5
-                    transport.banner_timeout = 5
-                    transport.start_client(timeout=7)
+                    transport.auth_timeout = 30
+                    transport.banner_timeout = 15
+                    transport.start_client(timeout=15)
                     actual = transport.get_remote_server_key()
                     if known is None:
                         status, key = "等待确认主机指纹", fingerprint(actual)
                     elif fingerprint(actual) != known:
                         status, pause = "连接失败：主机指纹已改变", True
                     else:
-                        exclusive.authenticate_transport(transport, user, password, row=elevation)
+                        auth_method = exclusive.authenticate_transport(transport, user, password, row=probe_row)
                         if not transport.is_authenticated():
                             status, pause = "连接失败：需要额外认证", False
                         else:
+                            probe_meta["auth_method"] = auth_method
+                            if probe_row is not None and not probe_row.get("exclusive"):
+                                if probe_row.get("auto_push_ssh_key") and probe_row.get("ssh_key_path"):
+                                    try:
+                                        push_res = ssh_keys.push_key_on_transport(
+                                            transport,
+                                            user,
+                                            probe_row["ssh_key_path"],
+                                            elevation=probe_row,
+                                        )
+                                        probe_meta["auto_push_done"] = True
+                                        probe_meta["ssh_key_rejected"] = False
+                                        if push_res.get("added"):
+                                            probe_meta["key_status_note"] = "首次密码登录成功，已自动将对应公钥追加至远端（后续将优先免密登录）"
+                                        else:
+                                            probe_meta["key_status_note"] = "远端已存在该公钥，后续将优先免密登录"
+                                    except Exception as push_exc:
+                                        probe_meta["auto_push_done"] = True
+                                        probe_meta["ssh_key_rejected"] = True
+                                        probe_meta["key_status_note"] = (
+                                            f"首次密码登录成功，但自动推送公钥失败（已暂用密码登录，可右键「管理 / 推送公钥…」重试）：{push_exc}"
+                                        )
+                                elif auth_method == "publickey":
+                                    probe_meta["ssh_key_rejected"] = False
+                                    probe_meta["key_status_note"] = ""
+                                elif probe_row.get("ssh_key_rejected") and not was_key_rejected:
+                                    probe_meta["ssh_key_rejected"] = True
+                                    probe_meta["key_status_note"] = (
+                                        "远端未接受所选私钥（可能尚未推送或 sshd 禁止公钥登录），已回退密码登录；可右键「管理 / 推送公钥…」处理"
+                                    )
                             try:
-                                resources = npu.collect(transport, elevation=elevation)
+                                resources = npu.collect(transport, elevation=probe_row)
                                 resource_status = resources["warning"] or f"采集成功 · {len(resources['devices'])} 个设备单元 · {len(resources['processes'])} 条占用记录"
                             except npu.SudoError as exc:
                                 resource_status = f"NPU 采集权限不足（SSH 已连接）：{exc}"
@@ -3732,8 +3852,11 @@ class Monitor:
                                 resource_status = f"NPU 采集失败（SSH 已连接）：{exc}"
         except paramiko.BadAuthenticationType as exc:
             status, pause = "认证失败：服务器不支持密码登录，允许方式 " + ", ".join(exc.allowed_types), False
-        except paramiko.AuthenticationException:
-            status, pause = "认证失败：用户名或密码错误，或服务器禁止该账户登录（服务器未提供具体原因）", False
+        except paramiko.AuthenticationException as exc:
+            if exclusive._is_auth_timeout_error(exc):
+                status, pause = "连接超时：SSH 认证响应超时（服务器高负载或 PAM 响应缓慢，非密码错误）", False
+            else:
+                status, pause = "认证失败：用户名或密码错误，或服务器禁止该账户登录（服务器未提供具体原因）", False
         except ConnectionRefusedError:
             status = "连接失败：端口拒绝连接，请检查 SSH 服务及端口"
         except TimeoutError:
@@ -3743,11 +3866,17 @@ class Monitor:
         except EOFError:
             status = "连接中断：服务器提前关闭了连接"
         except paramiko.SSHException as exc:
-            status = f"SSH 协议或握手失败：{exc}"
+            msg = str(exc)
+            if "banner" in msg.lower() or "timeout" in msg.lower():
+                status = f"连接超时：SSH 握手或协议响应超时（服务器高负载或连接拥堵）：{msg}"
+            else:
+                status = f"SSH 协议或握手失败：{msg}"
         except Exception as exc:
             status, pause = f"检测失败：{type(exc).__name__}", False
         finally:
-            if generation is None:
+            if probe_meta:
+                self.events.put((ident, status, key, pause, resources, resource_status, generation, probe_meta))
+            elif generation is None:
                 self.events.put((ident, status, key, pause, resources, resource_status))
             else:
                 self.events.put((ident, status, key, pause, resources, resource_status, generation))
@@ -3759,6 +3888,7 @@ class Monitor:
             event = self.events.get_nowait()
             ident, status, key, pause, resources, resource_status = event[:6]
             generation = event[6] if len(event) > 6 else None
+            probe_meta = event[7] if len(event) > 7 else None
             row = self.targets.get(ident)
             if row is None:
                 continue
@@ -3766,8 +3896,21 @@ class Monitor:
                 continue
             row["in_flight"] = False
             single_retry = row.pop("single_retry", False)
+            meta_persisted = False
+            if probe_meta:
+                if probe_meta.get("auto_push_done") and row.get("auto_push_ssh_key"):
+                    row["auto_push_ssh_key"] = False
+                    meta_persisted = True
+                if "ssh_key_rejected" in probe_meta:
+                    row["ssh_key_rejected"] = bool(probe_meta["ssh_key_rejected"])
+                if "key_status_note" in probe_meta:
+                    row["key_status_note"] = probe_meta["key_status_note"]
+                if "auth_method" in probe_meta:
+                    row["last_auth_method"] = probe_meta["auth_method"]
             if row.get("proc_password_failed", False) != row["proc_password_blocked"].is_set():
                 row["proc_password_failed"] = row["proc_password_blocked"].is_set()
+                meta_persisted = True
+            if meta_persisted:
                 self.persist()
             previous = (row["failures"], row["paused"])
             in_group = self.is_in_active_group(row)
