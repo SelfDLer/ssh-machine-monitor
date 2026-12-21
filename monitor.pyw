@@ -159,7 +159,7 @@ class Monitor:
         self.action_busy = False
         ttk.Label(
             frame,
-            text="自动刷新 · 10 秒  ｜  仅监控当前所选分组  ｜  右键选中行执行操作  ｜  Ctrl / Shift 多选，Ctrl+A 全选  ｜  点击表头排序，拖动分隔线调高度",
+            text="自动刷新 · 10 秒  ｜  仅监控当前所选分组  ｜  右键选中行执行操作  ｜  左键拖动 / Ctrl / Shift 多选，Ctrl+A 全选  ｜  点击表头排序，拖动分隔线调高度",
             style="Summary.TLabel",
             anchor="w",
         ).pack(side="bottom", fill="x", pady=(6, 0))
@@ -189,11 +189,21 @@ class Monitor:
             (145, 105, 112, 125, 115, 112, 92, 92, 122, 66, 84), 5, expand=True)
         self._update_sort_headings()
         self.table.configure(selectmode="extended")
+        self._drag_anchor = None
+        self._drag_start_y = 0
+        self._drag_active = False
+        self._drag_ctrl = False
+        self._drag_base_selection = ()
         self.table.bind("<<TreeviewSelect>>", self.render)
+        self.table.bind("<ButtonPress-1>", self._on_table_b1_press)
+        self.table.bind("<B1-Motion>", self._on_table_b1_drag)
+        self.table.bind("<ButtonRelease-1>", self._on_table_b1_release)
         self.table.bind("<Double-1>", self.open_details)
         self.table.bind("<Control-a>", self.select_all)
         self.table.bind("<Control-A>", self.select_all)
         self.table.bind("<Button-3>", self.open_context_menu)
+        root.bind_all("<MouseWheel>", self._on_mousewheel)
+        root.bind_all("<Shift-MouseWheel>", lambda e: self._on_mousewheel(e, horizontal=True))
         detail_head = ttk.Frame(detail)
         detail_head.pack(fill="x", pady=(0, 4))
         self.selection_title = ttk.Label(detail_head, text="选择机器查看资源", font=("Microsoft YaHei UI", 11, "bold"))
@@ -419,6 +429,114 @@ class Monitor:
         text.pack(side="left", fill="both", expand=True)
         return wrap_frame, text
 
+    def _on_mousewheel(self, event, horizontal=False):
+        delta = getattr(event, "delta", 0)
+        if not delta:
+            return None
+        try:
+            target = event.widget.winfo_containing(event.x_root, event.y_root)
+        except Exception:
+            target = None
+        if target is None:
+            target = event.widget
+        if target is None:
+            return None
+        if isinstance(target, (ttk.Combobox, ttk.Spinbox)) or "popdown" in str(target).lower():
+            return None
+
+        step = -int(delta / 120) if abs(delta) >= 120 else (-1 if delta > 0 else 1)
+        cur = target
+        while cur is not None:
+            if isinstance(cur, (ttk.Combobox, ttk.Spinbox)) or "popdown" in str(cur).lower():
+                return None
+            if isinstance(cur, (ttk.Treeview, tk.Listbox, tk.Text, tk.Canvas)):
+                try:
+                    if horizontal:
+                        first, last = cur.xview()
+                        if last - first < 0.9999:
+                            cur.xview_scroll(step * 3, "units")
+                            return "break"
+                    else:
+                        if isinstance(cur, tk.Canvas) and not cur.cget("scrollregion"):
+                            pass
+                        else:
+                            first, last = cur.yview()
+                            if last - first < 0.9999:
+                                units = step * (2 if isinstance(cur, tk.Canvas) else 3)
+                                cur.yview_scroll(units, "units")
+                                return "break"
+                except tk.TclError:
+                    pass
+            if isinstance(cur, (tk.Tk, tk.Toplevel)):
+                break
+            cur = getattr(cur, "master", None)
+        return None
+
+    def _on_table_b1_press(self, event):
+        self._drag_anchor = None
+        self._drag_active = False
+        self._drag_ctrl = False
+        self._drag_base_selection = ()
+        region = self.table.identify_region(event.x, event.y)
+        row_id = self.table.identify_row(event.y)
+        if region not in ("cell", "tree") or not row_id:
+            return None
+        if event.state & 0x0001:
+            return None
+        self._drag_anchor = row_id
+        self._drag_start_y = event.y
+        self._drag_ctrl = bool(event.state & 0x0004)
+        self._drag_base_selection = tuple(self.table.selection()) if self._drag_ctrl else ()
+        return None
+
+    def _on_table_b1_drag(self, event):
+        if not self._drag_anchor:
+            return None
+        children = self.table.get_children()
+        if not children or self._drag_anchor not in children:
+            return None
+        row_id = self.table.identify_row(event.y)
+        if not row_id:
+            height = self.table.winfo_height()
+            if event.y < 28:
+                self.table.yview_scroll(-1, "units")
+                row_id = self.table.identify_row(30) or children[0]
+            elif height > 0 and event.y >= height - 4:
+                self.table.yview_scroll(1, "units")
+                row_id = self.table.identify_row(max(30, height - 10)) or children[-1]
+            else:
+                return "break" if self._drag_active else None
+        if not self._drag_active:
+            if row_id == self._drag_anchor and abs(event.y - self._drag_start_y) < 6:
+                return None
+            self._drag_active = True
+        anchor_idx = children.index(self._drag_anchor)
+        target_idx = children.index(row_id)
+        lo, hi = (anchor_idx, target_idx) if anchor_idx <= target_idx else (target_idx, anchor_idx)
+        dragged = list(children[lo : hi + 1])
+        if self._drag_ctrl:
+            merged = list(self._drag_base_selection)
+            seen = set(merged)
+            for item in dragged:
+                if item not in seen:
+                    seen.add(item)
+                    merged.append(item)
+            new_selection = tuple(merged)
+        else:
+            new_selection = tuple(dragged)
+        if tuple(self.table.selection()) != new_selection:
+            self.table.selection_set(new_selection)
+        self.table.focus(row_id)
+        self.table.see(row_id)
+        return "break"
+
+    def _on_table_b1_release(self, event):
+        self._drag_anchor = None
+        self._drag_active = False
+        self._drag_ctrl = False
+        self._drag_base_selection = ()
+        return None
+
     def open_context_menu(self, event):
         row_id = self.table.identify_row(event.y)
         if not row_id:
@@ -444,6 +562,7 @@ class Monitor:
                 if group not in seen:
                     seen.add(group)
                     names.append(group)
+        names.sort(key=storage.group_sort_key)
         return names
 
     def is_in_active_group(self, row):
@@ -737,7 +856,7 @@ class Monitor:
         list_frame = ttk.LabelFrame(container, text="选择分组（每台机器可同时属于多个组）", padding=8)
         list_frame.pack(fill="both", expand=True)
 
-        canvas = tk.Canvas(list_frame, bg="#f3f6fa", highlightthickness=0, height=150)
+        canvas = tk.Canvas(list_frame, bg="#f3f6fa", highlightthickness=0, height=150, yscrollincrement=20)
         scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=canvas.yview)
         checks_holder = ttk.Frame(canvas)
         checks_holder.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
@@ -779,6 +898,7 @@ class Monitor:
                 if name not in known_groups:
                     known_groups.append(name)
                 group_vars[name] = tk.BooleanVar(value=True)
+            known_groups.sort(key=storage.group_sort_key)
             new_group_var.set("")
             render_checks()
 

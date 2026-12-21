@@ -32,6 +32,25 @@ def normalize_groups(groups):
     return result
 
 
+def group_sort_key(name):
+    text = str(name or "").strip()
+    if text == "常用":
+        tier = 0
+    elif text and not text[0].isdigit():
+        tier = 1
+    else:
+        tier = 2
+    tokens = []
+    for part in re.split(r"(\d+)", text):
+        if not part:
+            continue
+        if part.isdigit():
+            tokens.append((0, int(part), len(part), part))
+        else:
+            tokens.append((1, part.lower(), part))
+    return (tier, tokens, text)
+
+
 class Blob(ctypes.Structure):
     _fields_ = [("size", wintypes.DWORD), ("data", ctypes.POINTER(ctypes.c_ubyte))]
 
