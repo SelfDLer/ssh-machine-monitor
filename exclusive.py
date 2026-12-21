@@ -371,6 +371,19 @@ def _load_private_key(key_path):
     raise RuntimeError(f"无法加载本地私钥 {key_path}：{last_error}")
 
 
+def start_ssh_client(transport, banner_timeout=20, handshake_timeout=25, auth_timeout=30):
+    transport.auth_timeout = auth_timeout
+    transport.banner_timeout = banner_timeout
+    transport.start_client(timeout=handshake_timeout)
+    if not transport.is_active():
+        saved_exc = getattr(transport, "get_exception", lambda: None)()
+        if isinstance(saved_exc, Exception):
+            raise saved_exc
+        raise EOFError("SSH 握手阶段服务端提前断开连接（服务器高负载或 sshd 并发受限）")
+    if not getattr(transport, "initial_kex_done", True):
+        raise TimeoutError(f"SSH 握手（Banner/KEX）超过 {handshake_timeout} 秒未完成（服务器高负载或 sshd 响应缓慢）")
+
+
 def _open_transport(row, password=None, key_path=None, prefer_row_key=False):
     ip, port, user = row["target"]
     secret = row["password"] if password is None else password
@@ -378,10 +391,16 @@ def _open_transport(row, password=None, key_path=None, prefer_row_key=False):
     try:
         transport = paramiko.Transport(sock)
         try:
-            transport.auth_timeout = 30
-            transport.banner_timeout = 15
-            transport.start_client(timeout=15)
-            key = transport.get_remote_server_key()
+            try:
+                start_ssh_client(transport)
+                key = transport.get_remote_server_key()
+            except paramiko.SSHException as exc:
+                low = str(exc).lower()
+                if "no existing session" in low:
+                    raise TimeoutError("SSH 握手未完成或服务端提前断开连接（服务器高负载或 sshd 并发受限）") from exc
+                if "banner" in low or "timeout" in low:
+                    raise TimeoutError(f"SSH 握手或协议响应超时（服务器高负载或连接拥堵）：{exc}") from exc
+                raise
             actual = "SHA256:" + base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip("=")
             if not row.get("key") or actual != row["key"]:
                 raise RuntimeError("主机指纹未确认或已改变")
@@ -396,6 +415,11 @@ def _open_transport(row, password=None, key_path=None, prefer_row_key=False):
             except paramiko.AuthenticationException as exc:
                 if _is_auth_timeout_error(exc):
                     raise TimeoutError("SSH 认证响应超时（服务器高负载或 PAM 响应缓慢，非密码错误）") from exc
+                raise
+            except paramiko.SSHException as exc:
+                low = str(exc).lower()
+                if "no existing session" in low:
+                    raise TimeoutError("SSH 会话在认证阶段被服务端提前断开（服务器高负载或 sshd 并发受限）") from exc
                 raise
             if not transport.is_authenticated():
                 raise RuntimeError("SSH 认证失败")

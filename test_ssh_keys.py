@@ -225,6 +225,32 @@ class SshKeysUnitTests(unittest.TestCase):
             # Must NOT include target in elevation so non-root users write their own authorized_keys without sudo
             self.assertNotIn("target", captured["elevation"])
 
+    def test_start_ssh_client_detects_silent_kex_timeout_and_early_disconnect(self):
+        # 1. Paramiko start_client silently returns on timeout with initial_kex_done=False
+        t_kex_timeout = Mock()
+        t_kex_timeout.is_active.return_value = True
+        t_kex_timeout.initial_kex_done = False
+        with self.assertRaises(TimeoutError) as ctx:
+            exclusive.start_ssh_client(t_kex_timeout)
+        self.assertIn("SSH 握手（Banner/KEX）超过 25 秒", str(ctx.exception))
+        self.assertEqual(t_kex_timeout.banner_timeout, 20)
+        self.assertEqual(t_kex_timeout.auth_timeout, 30)
+        t_kex_timeout.start_client.assert_called_once_with(timeout=25)
+
+        # 2. Server closes connection during handshake (active=False, no saved exception)
+        t_drop = Mock()
+        t_drop.is_active.return_value = False
+        t_drop.get_exception.return_value = None
+        with self.assertRaises(EOFError) as ctx2:
+            exclusive.start_ssh_client(t_drop)
+        self.assertIn("提前断开", str(ctx2.exception))
+
+        # 3. Healthy handshake succeeds cleanly
+        t_ok = Mock()
+        t_ok.is_active.return_value = True
+        t_ok.initial_kex_done = True
+        exclusive.start_ssh_client(t_ok)
+
 
 class SshKeysRemoteWorkflowTests(unittest.TestCase):
     def test_scan_remote_authorized_keys_matches_local_keys(self):

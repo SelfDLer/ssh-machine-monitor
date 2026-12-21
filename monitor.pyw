@@ -3798,9 +3798,7 @@ class Monitor:
         try:
             with socket.create_connection((ip, port), timeout=8) as sock:
                 with paramiko.Transport(sock) as transport:
-                    transport.auth_timeout = 30
-                    transport.banner_timeout = 15
-                    transport.start_client(timeout=15)
+                    exclusive.start_ssh_client(transport)
                     actual = transport.get_remote_server_key()
                     if known is None:
                         status, key = "等待确认主机指纹", fingerprint(actual)
@@ -3859,16 +3857,21 @@ class Monitor:
                 status, pause = "认证失败：用户名或密码错误，或服务器禁止该账户登录（服务器未提供具体原因）", False
         except ConnectionRefusedError:
             status = "连接失败：端口拒绝连接，请检查 SSH 服务及端口"
-        except TimeoutError:
-            status = "连接超时：请检查 IP、网络、防火墙及服务器响应"
+        except TimeoutError as exc:
+            msg = str(exc).strip()
+            status = f"连接超时：{msg}" if msg.startswith("SSH ") else "连接超时：请检查 IP、网络、防火墙及服务器响应"
         except OSError as exc:
             status = f"网络连接失败：{exc}"
-        except EOFError:
-            status = "连接中断：服务器提前关闭了连接"
+        except EOFError as exc:
+            msg = str(exc).strip()
+            status = f"连接中断：{msg}" if msg.startswith("SSH ") else "连接中断：服务器提前关闭了连接"
         except paramiko.SSHException as exc:
             msg = str(exc)
-            if "banner" in msg.lower() or "timeout" in msg.lower():
+            low = msg.lower()
+            if "banner" in low or "timeout" in low:
                 status = f"连接超时：SSH 握手或协议响应超时（服务器高负载或连接拥堵）：{msg}"
+            elif "no existing session" in low:
+                status = "连接中断：SSH 握手未完成或服务端提前断开连接（服务器高负载或 sshd 并发受限）"
             else:
                 status = f"SSH 协议或握手失败：{msg}"
         except Exception as exc:

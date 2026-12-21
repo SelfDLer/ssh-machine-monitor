@@ -516,10 +516,16 @@ def run(row, remote_command, kind=None, on_output=None):
     ip, port, user = row["target"]
     with socket.create_connection((ip, port), timeout=8) as sock:
         with paramiko.Transport(sock) as transport:
-            transport.auth_timeout = 30
-            transport.banner_timeout = 15
-            transport.start_client(timeout=15)
-            key = transport.get_remote_server_key()
+            try:
+                exclusive.start_ssh_client(transport)
+                key = transport.get_remote_server_key()
+            except paramiko.SSHException as exc:
+                low = str(exc).lower()
+                if "no existing session" in low:
+                    raise TimeoutError("SSH 握手未完成或服务端提前断开连接（服务器高负载或 sshd 并发受限）") from exc
+                if "banner" in low or "timeout" in low:
+                    raise TimeoutError(f"SSH 握手或协议响应超时（服务器高负载或连接拥堵）：{exc}") from exc
+                raise
             actual = "SHA256:" + base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip("=")
             if not row.get("key") or actual != row["key"]:
                 raise RuntimeError("主机指纹未确认或已改变")
@@ -528,6 +534,10 @@ def run(row, remote_command, kind=None, on_output=None):
             except paramiko.AuthenticationException as exc:
                 if exclusive._is_auth_timeout_error(exc):
                     raise TimeoutError("SSH 认证响应超时（服务器高负载或 PAM 响应缓慢，非密码错误）") from exc
+                raise
+            except paramiko.SSHException as exc:
+                if "no existing session" in str(exc).lower():
+                    raise TimeoutError("SSH 会话在认证阶段被服务端提前断开（服务器高负载或 sshd 并发受限）") from exc
                 raise
             if not transport.is_authenticated():
                 raise RuntimeError("认证失败")
