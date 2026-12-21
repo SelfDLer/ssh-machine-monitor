@@ -484,6 +484,8 @@ def parse_line(raw):
 
 try:
     payload = json.loads(sys.stdin.read() or "{}")
+    if isinstance(payload, str):
+        payload = json.loads(payload)
 except Exception as exc:
     sys.stderr.write(f"无效的公钥操作载荷: {exc}\n")
     sys.exit(2)
@@ -587,10 +589,11 @@ def scan_remote_authorized_keys(row, local_keys=None):
             by_identity.setdefault((item["key_type"], item["key_blob"]), []).append(item)
 
     target_user = row["target"][2]
+    exec_ctx = {"password": row.get("password", "")}
     sock, transport = exclusive._open_transport(row, prefer_row_key=True)
     try:
         cmd = build_scan_authorized_keys_command(target_user)
-        raw = npu.execute(transport, cmd, timeout=25, label="扫描远端公钥", elevation=row)
+        raw = npu.execute(transport, cmd, timeout=25, label="扫描远端公钥", elevation=exec_ctx)
         data = json.loads(raw)
     finally:
         transport.close()
@@ -687,12 +690,13 @@ def apply_authorized_keys_change(
     verify_error = None
     total_keys = 0
 
+    exec_ctx = {"password": row.get("password", "")}
     sock, transport = exclusive._open_transport(row, prefer_row_key=True)
     try:
         if normalized_add:
             log("阶段 1：正在安全追加新公钥（自动去重，不覆盖他人公钥）…")
-            payload = json.dumps({"add_keys": normalized_add, "remove_identities": []}, ensure_ascii=False)
-            raw = npu.execute(transport, cmd, timeout=30, label="写入公钥", elevation=row, stdin_payload=payload)
+            payload = {"add_keys": normalized_add, "remove_identities": []}
+            raw = npu.execute(transport, cmd, timeout=30, label="写入公钥", elevation=exec_ctx, stdin_payload=payload)
             res1 = json.loads(raw)
             added = list(res1.get("added") or [])
             already_present = list(res1.get("already_present") or [])
@@ -713,8 +717,8 @@ def apply_authorized_keys_change(
         if clean_remove:
             step_label = "阶段 3：新公钥验证通过，正在精准移除勾选的旧公钥…" if normalized_add else "正在精准移除勾选的旧公钥…"
             log(step_label)
-            payload2 = json.dumps({"add_keys": [], "remove_identities": clean_remove}, ensure_ascii=False)
-            raw2 = npu.execute(transport, cmd, timeout=30, label="移除旧公钥", elevation=row, stdin_payload=payload2)
+            payload2 = {"add_keys": [], "remove_identities": clean_remove}
+            raw2 = npu.execute(transport, cmd, timeout=30, label="移除旧公钥", elevation=exec_ctx, stdin_payload=payload2)
             res2 = json.loads(raw2)
             removed = list(res2.get("removed") or [])
             total_keys = int(res2.get("total_keys") or 0)
@@ -730,4 +734,35 @@ def apply_authorized_keys_change(
         "verified": verified,
         "verify_error": verify_error,
         "total_keys": total_keys,
+    }
+
+
+def push_key_on_transport(transport, target_user, private_key_path, elevation=None):
+    """Safely append the matching public key of private_key_path over an already-authenticated transport.
+
+    Deduplicates by (key_type, key_blob), preserves all existing keys byte-for-byte,
+    maintains 0700/0600 permissions and SELinux context, and uses MTU-safe chunked delivery.
+    """
+    check = validate_private_key_file(private_key_path)
+    if not check.get("ok"):
+        raise RuntimeError(check.get("error", "私钥文件不可用"))
+    pubkey_line = check["pubkey_line"]
+    cmd = build_modify_authorized_keys_command(target_user)
+    payload = {"add_keys": [pubkey_line], "remove_identities": []}
+    exec_ctx = {"password": (elevation or {}).get("password", "")}
+    raw = npu.execute(
+        transport,
+        cmd,
+        timeout=30,
+        label="自动推送公钥",
+        elevation=exec_ctx,
+        stdin_payload=payload,
+    )
+    res = json.loads(raw)
+    return {
+        "ok": True,
+        "added": list(res.get("added") or []),
+        "already_present": list(res.get("already_present") or []),
+        "total_keys": int(res.get("total_keys") or 0),
+        "fingerprint": check["fingerprint"],
     }

@@ -32,6 +32,25 @@ def normalize_groups(groups):
     return result
 
 
+def group_sort_key(name):
+    text = str(name or "").strip()
+    if text == "常用":
+        tier = 0
+    elif text and not text[0].isdigit():
+        tier = 1
+    else:
+        tier = 2
+    tokens = []
+    for part in re.split(r"(\d+)", text):
+        if not part:
+            continue
+        if part.isdigit():
+            tokens.append((0, int(part), len(part), part))
+        else:
+            tokens.append((1, part.lower(), part))
+    return (tier, tokens, text)
+
+
 class Blob(ctypes.Structure):
     _fields_ = [("size", wintypes.DWORD), ("data", ctypes.POINTER(ctypes.c_ubyte))]
 
@@ -114,6 +133,8 @@ def save(rows, path=None):
         ssh_key_path = str(row.get("ssh_key_path") or "").strip()
         if ssh_key_path:
             item["ssh_key_path"] = ssh_key_path
+            if row.get("auto_push_ssh_key"):
+                item["auto_push_ssh_key"] = True
         if row.get("exclusive"):
             encoded = json.dumps(row["exclusive"], ensure_ascii=False).encode("utf-8")
             item["exclusive"] = base64.b64encode(protect(encoded)).decode()
@@ -136,6 +157,7 @@ def load(path=None):
         row["password"] = protect(base64.b64decode(row["password"]), decrypt=True).decode()
         row["groups"] = normalize_groups(row.get("groups"))
         row["ssh_key_path"] = str(row.get("ssh_key_path") or "").strip()
+        row["auto_push_ssh_key"] = bool(row.get("auto_push_ssh_key", False)) if row["ssh_key_path"] else False
         if row.get("exclusive"):
             decoded = protect(base64.b64decode(row["exclusive"]), decrypt=True).decode("utf-8")
             row["exclusive"] = json.loads(decoded)

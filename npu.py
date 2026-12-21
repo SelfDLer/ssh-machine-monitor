@@ -166,12 +166,16 @@ def execute(transport, command, timeout=15, label="远程命令", on_output=None
         if on_output and sensitive_stream and stdout:
             on_output(stdout)
         if code:
-            detail = stderr.strip() or stdout.strip() or f"命令退出码 {code}"
+            clean_stderr = "\n".join(
+                line for line in stderr.splitlines()
+                if not line.startswith(marker + "_")
+            ).strip()
+            detail = clean_stderr or stdout.strip() or f"命令退出码 {code}"
             if secrets_to_redact:
                 detail = _redact(detail, secrets_to_redact)
             if elevate:
                 raise SudoError(f"sudo 或提权后命令失败：{detail}。需要服务器允许免交互执行 sudo /bin/sh；仅授权 sudo su 的环境需管理员核对授权。")
-            raise CommandError(detail, stdout, stderr, code)
+            raise CommandError(detail, stdout, clean_stderr, code)
         return stdout
 
 
