@@ -1,15 +1,24 @@
 import base64
 import ctypes
-from ctypes import wintypes
 import json
 import os
 from pathlib import Path
 import re
+import subprocess
+import sys
 import tempfile
+
+if os.name == "nt":
+    from ctypes import wintypes
 
 ALL_GROUP = "全部机器"
 UNGROUPED_GROUP = "未分组"
 RESERVED_GROUPS = {ALL_GROUP, UNGROUPED_GROUP}
+
+_POSIX_MAGIC = b"MMGCM1"
+_KEYCHAIN_SERVICE = "AscendMachineMonitor"
+_KEYCHAIN_ACCOUNT = "master-key"
+_POSIX_MASTER_KEY_CACHE = None
 
 
 def normalize_groups(groups):
@@ -51,11 +60,26 @@ def group_sort_key(name):
     return (tier, tokens, text)
 
 
-class Blob(ctypes.Structure):
-    _fields_ = [("size", wintypes.DWORD), ("data", ctypes.POINTER(ctypes.c_ubyte))]
+if os.name == "nt":
+    class Blob(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("data", ctypes.POINTER(ctypes.c_ubyte))]
 
 
-def protect(data, decrypt=False):
+def app_data_dir():
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "MachineMonitor"
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA")
+        if base:
+            return Path(base) / "MachineMonitor"
+        return Path.home() / "AppData" / "Local" / "MachineMonitor"
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        return Path(xdg) / "MachineMonitor"
+    return Path.home() / ".config" / "MachineMonitor"
+
+
+def _protect_windows(data, decrypt=False):
     buffer = ctypes.create_string_buffer(data)
     source = Blob(len(data), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_ubyte)))
     result = Blob()
@@ -76,20 +100,150 @@ def protect(data, decrypt=False):
         kernel.LocalFree(result.data)
 
 
+def _read_macos_keychain_key():
+    if sys.platform != "darwin":
+        return None
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/security", "find-generic-password", "-s", _KEYCHAIN_SERVICE, "-a", _KEYCHAIN_ACCOUNT, "-w"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=5,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    secret = (proc.stdout or "").strip()
+    try:
+        raw = bytes.fromhex(secret)
+        return raw if len(raw) == 32 else None
+    except ValueError:
+        return None
+
+
+def _write_macos_keychain_key(raw_key):
+    if sys.platform != "darwin":
+        return False
+    try:
+        proc = subprocess.run(
+            [
+                "/usr/bin/security", "add-generic-password",
+                "-s", _KEYCHAIN_SERVICE,
+                "-a", _KEYCHAIN_ACCOUNT,
+                "-l", "Ascend Machine Monitor Master Key",
+                "-w", raw_key.hex(),
+                "-U",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=5,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def _master_key_file():
+    return app_data_dir() / ".master.key"
+
+
+def _load_or_create_posix_master_key():
+    global _POSIX_MASTER_KEY_CACHE
+    if _POSIX_MASTER_KEY_CACHE is not None:
+        return _POSIX_MASTER_KEY_CACHE
+
+    key = _read_macos_keychain_key()
+    if key is not None:
+        _POSIX_MASTER_KEY_CACHE = key
+        return key
+
+    key_file = _master_key_file()
+    if key_file.is_file():
+        try:
+            raw = bytes.fromhex(key_file.read_text(encoding="utf-8").strip())
+            if len(raw) == 32:
+                _POSIX_MASTER_KEY_CACHE = raw
+                return raw
+        except Exception:
+            pass
+
+    raw = os.urandom(32)
+    if _write_macos_keychain_key(raw):
+        _POSIX_MASTER_KEY_CACHE = raw
+        return raw
+
+    key_file.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(key_file.parent, 0o700)
+    except OSError:
+        pass
+    descriptor, temporary = tempfile.mkstemp(dir=key_file.parent, prefix=".master.key.")
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write(raw.hex() + "\n")
+        try:
+            os.chmod(temporary, 0o600)
+        except OSError:
+            pass
+        os.replace(temporary, key_file)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    _POSIX_MASTER_KEY_CACHE = raw
+    return raw
+
+
+def _protect_posix(data, decrypt=False):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    key = _load_or_create_posix_master_key()
+    aesgcm = AESGCM(key)
+    if not decrypt:
+        nonce = os.urandom(12)
+        return _POSIX_MAGIC + nonce + aesgcm.encrypt(nonce, data, None)
+    if not data.startswith(_POSIX_MAGIC) or len(data) < len(_POSIX_MAGIC) + 12 + 16:
+        raise ValueError("加密凭据格式无效或已损坏")
+    offset = len(_POSIX_MAGIC)
+    nonce = data[offset:offset + 12]
+    ciphertext = data[offset + 12:]
+    return aesgcm.decrypt(nonce, ciphertext, None)
+
+
+def protect(data, decrypt=False):
+    if os.name == "nt":
+        return _protect_windows(data, decrypt=decrypt)
+    return _protect_posix(data, decrypt=decrypt)
+
+
 def config_path():
-    return Path(os.environ["LOCALAPPDATA"]) / "MachineMonitor" / "machines.json"
+    return app_data_dir() / "machines.json"
 
 
 def groups_config_path():
-    return Path(os.environ["LOCALAPPDATA"]) / "MachineMonitor" / "groups.json"
+    return app_data_dir() / "groups.json"
 
 
 def _write_json_atomic(path, payload):
     path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(path.parent, 0o700)
+        except OSError:
+            pass
     descriptor, temporary = tempfile.mkstemp(dir=path.parent)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             json.dump(payload, stream, ensure_ascii=False)
+        if os.name != "nt":
+            try:
+                os.chmod(temporary, 0o600)
+            except OSError:
+                pass
         os.replace(temporary, path)
     finally:
         if os.path.exists(temporary):
