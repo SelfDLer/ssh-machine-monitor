@@ -151,15 +151,18 @@ def format_restore_time_short(value, now=None):
     current = now if now is not None else datetime.now().astimezone()
     if current.tzinfo is None:
         current = current.astimezone()
+    dt = dt.astimezone(current.tzinfo)
     if dt.date() == current.date():
         return dt.strftime("%H:%M")
     return dt.strftime("%m-%d %H:%M")
 
 
-def format_restore_time_full(value):
+def format_restore_time_full(value, tz=None):
     dt = parse_iso_datetime(value)
     if dt is None:
         return ""
+    if tz is not None:
+        dt = dt.astimezone(tz)
     return dt.strftime("%Y-%m-%d %H:%M:%S")
 
 
