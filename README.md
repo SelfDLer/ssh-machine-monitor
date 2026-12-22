@@ -8,7 +8,7 @@
   - 凭据存储与加密跨平台化：Windows 继续使用 `%LOCALAPPDATA%\MachineMonitor\` 与 DPAPI；macOS 自动使用 `~/Library/Application Support/MachineMonitor/` 并结合 **macOS 钥匙串（Keychain）+ AES-256-GCM**（复用已有 `cryptography`，零新增依赖）加密保存密码与独占备份（无钥匙串环境自动降级为 `0600` 本地密钥文件）；
   - 原生交互适配：支持 `Terminal.app` 一键打开 SSH 登录、Finder 打开密钥目录、`fcntl.flock` 单实例锁、`caffeinate -i` 定时恢复防空闲睡眠、`Button-2` / `Ctrl+Click` 右键菜单、`Cmd+A` / `Cmd` 多选、触控板平滑滚轮与 `PingFang SC` / `Menlo` 字体。
 - **Windows + macOS arm64 双平台 GitHub Actions 自动测试、打包与 Release 发布**：
-  - 新增 [.github/workflows/release-build.yml](.github/workflows/release-build.yml) 与本地打包脚本 [build_macos.sh](build_macos.sh)：自动在 `windows-latest`（x64）与 `macos-14`（Apple Silicon arm64，含隔离 Keychain 测试、`lipo -archs` 架构校验、ad-hoc 签名与 `--smoke-test` 打包体启动自检）双端运行测试并构建带 `.sha256` 校验和的 `MachineMonitor-vX.Y.Z.exe`、`MachineMonitor-vX.Y.Z-macos-arm64.dmg` 与 `.zip`；推送 `v*` tag 时自动核验校验和并挂到对应 GitHub Release；
+  - 新增 [.github/workflows/release-build.yml](.github/workflows/release-build.yml) 与本地打包脚本 [build_macos.sh](build_macos.sh)：自动在 `windows-latest`（x64）与 `macos-15`（Apple Silicon arm64，含隔离 Keychain 测试、`lipo -archs` 架构校验、ad-hoc 签名与 `--smoke-test` 打包体启动自检）双端运行测试并构建带 `.sha256` 校验和的 `MachineMonitor-vX.Y.Z.exe`、`MachineMonitor-vX.Y.Z-macos-arm64.dmg` 与 `.zip`；推送 `v*` tag 时自动核验校验和并挂到对应 GitHub Release；
   - macOS 首次从浏览器下载打开若遇到 Gatekeeper 提示，可在终端执行一次 `xattr -cr /Applications/MachineMonitor-v0.11.2.app` 后正常双击打开。
 - **可拉伸进程详情面板与大窗查看**：进程表与详情卡片升级为可上下拖拽调整高度的分栏面板（支持拖动分隔线、抓手条或蓝色标题栏并自动记忆高度，10 秒刷新保留滚动位置），修复长路径多余空行，新增「复制」与「大窗查看 ↗」（或双击进程行）完整浏览超长命令与容器挂载。本地 **107 项**离线单元测试全部通过。
 
