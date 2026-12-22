@@ -1,6 +1,6 @@
 import unittest
 from unittest.mock import MagicMock, patch
-import npu
+from core import npu
 
 
 class ExecutionTests(unittest.TestCase):

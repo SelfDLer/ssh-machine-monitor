@@ -7,8 +7,8 @@ import tkinter as tk
 from datetime import datetime, timedelta
 from tkinter import filedialog, messagebox, ttk
 
-import exclusive
-from platform_utils import IS_MACOS, IS_WINDOWS, MONO_FONT, UI_FONT
+from core import exclusive
+from core.platform_utils import IS_MACOS, IS_WINDOWS, MONO_FONT, UI_FONT
 
 class ExclusiveDialogsMixin:
     def _build_datetime_picker(self, parent, initial_dt=None):

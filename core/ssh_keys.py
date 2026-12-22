@@ -12,9 +12,7 @@ from pathlib import Path
 
 import paramiko
 
-import ssh_transport
-import exclusive
-import npu
+from core import exclusive, npu, ssh_transport
 
 SUPPORTED_KEY_TYPES = (
     "ssh-ed25519",

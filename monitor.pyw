@@ -12,14 +12,9 @@ from datetime import datetime
 from tkinter import messagebox, ttk
 
 import paramiko
-import storage
-import npu
-import exclusive
-import platform_utils
-import ssh_keys
-import ssh_transport
-from overview import summarize
-from platform_utils import (
+from core import exclusive, npu, platform_utils, ssh_keys, ssh_transport, storage
+from core.overview import summarize
+from core.platform_utils import (
     IS_MACOS,
     IS_WINDOWS,
     MONO_FONT,
@@ -29,7 +24,7 @@ from platform_utils import (
     release_single_instance_lock,
     set_prevent_idle_sleep,
 )
-from ssh_transport import host_key_fingerprint as fingerprint
+from core.ssh_transport import host_key_fingerprint as fingerprint
 from ui import (
     BatchDialogsMixin,
     ExclusiveDialogsMixin,

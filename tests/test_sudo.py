@@ -2,8 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock
-import npu
-import storage
+from core import npu, storage
 
 
 class SudoTests(unittest.TestCase):

@@ -4,8 +4,8 @@ import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-import actions
-from platform_utils import UI_FONT
+from core import actions
+from core.platform_utils import UI_FONT
 
 class BatchDialogsMixin:
     def batch_dialog(self, kind):

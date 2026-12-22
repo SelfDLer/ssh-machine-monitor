@@ -1,6 +1,6 @@
 import unittest
 from unittest.mock import Mock, patch
-import npu
+from core import npu
 
 class DirectoryRetryTests(unittest.TestCase):
     def test_transient_channel_retries_once(self):

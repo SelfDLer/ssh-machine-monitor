@@ -3,10 +3,9 @@ import runpy
 import unittest
 from unittest.mock import patch, Mock
 
-import npu
-import storage
-from overview import summarize
-from test_npu import SAMPLE
+from core import npu, storage
+from core.overview import summarize
+from tests.test_npu import SAMPLE
 
 
 class OverviewTests(unittest.TestCase):

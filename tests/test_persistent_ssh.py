@@ -7,12 +7,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import paramiko
 
-import actions
-import exclusive
-import npu
-import ssh_keys
-import ssh_transport
-import storage
+from core import actions, exclusive, npu, ssh_keys, ssh_transport, storage
 
 SAMPLE_PUBKEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl tester@host"
 

@@ -9,9 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
-import exclusive
-import npu
-import storage
+from core import exclusive, npu, storage
 
 SAMPLE_PUBKEY = "ssh-ed25519 " + base64.b64encode(b"0" * 32).decode() + " me@laptop"
 

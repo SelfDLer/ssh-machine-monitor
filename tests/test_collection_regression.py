@@ -3,9 +3,9 @@ import runpy
 import unittest
 from unittest.mock import MagicMock, patch
 
-import npu
-from overview import summarize
-from test_npu import SAMPLE
+from core import npu
+from core.overview import summarize
+from tests.test_npu import SAMPLE
 
 
 MULTICHIP = """

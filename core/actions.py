@@ -1,8 +1,7 @@
 import json
 import shlex
 
-import npu
-import ssh_transport
+from core import npu, ssh_transport
 
 DEFAULT_NOTICE = "各位同学好，这几台机器即将用于任务，请暂时不要占用 NPU 卡，并及时释放已有占用。感谢配合！"
 

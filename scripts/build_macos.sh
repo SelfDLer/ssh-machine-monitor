@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
 
 VERSION="${VERSION:-0.11.2}"
 APP_NAME="MachineMonitor-v${VERSION}"

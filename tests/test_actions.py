@@ -4,7 +4,7 @@ import shlex
 import signal
 import unittest
 from unittest.mock import mock_open, patch
-import actions
+from core import actions
 
 
 def _make_stat(pid, comm, state="S", ppid=1, starttime="100"):

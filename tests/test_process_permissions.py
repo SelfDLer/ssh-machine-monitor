@@ -6,8 +6,8 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-import npu
-from test_npu import SAMPLE
+from core import npu
+from tests.test_npu import SAMPLE
 
 ROW = {'target': ('host', 22, 'user')}
 DENIED = {'1431866': {'cwd': '权限不足', 'executable': '/bin/python', 'starttime': '123'}}

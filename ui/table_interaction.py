@@ -1,7 +1,7 @@
 import tkinter as tk
 from tkinter import ttk
 
-from platform_utils import IS_MACOS, UI_FONT
+from core.platform_utils import IS_MACOS, UI_FONT
 
 class TableInteractionMixin:
     def _on_mousewheel(self, event, horizontal=False):

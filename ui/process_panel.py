@@ -1,8 +1,8 @@
 import tkinter as tk
 from tkinter import ttk
 
-import npu
-from platform_utils import UI_FONT
+from core import npu
+from core.platform_utils import UI_FONT
 
 class ProcessPanelMixin:
     def _build_process_tab(self, parent):

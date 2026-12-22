@@ -1,8 +1,8 @@
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-import storage
-from platform_utils import UI_FONT
+from core import storage
+from core.platform_utils import UI_FONT
 
 class GroupDialogsMixin:
     def _refresh_entry_group_chips(self):

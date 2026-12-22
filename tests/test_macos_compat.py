@@ -8,8 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-import exclusive
-import storage
+from core import exclusive, storage
 
 
 class MacOSCompatTests(unittest.TestCase):
@@ -78,7 +77,7 @@ class MacOSCompatTests(unittest.TestCase):
                 )
 
     def test_monitor_build_terminal_ssh_command_quotes_spaces_and_quotes_safely(self):
-        module = runpy.run_path(str(Path(__file__).with_name("monitor.pyw")))
+        module = runpy.run_path(str(Path(__file__).resolve().parent.parent / "monitor.pyw"))
         root = tk.Tk()
         root.withdraw()
         try:
@@ -108,7 +107,7 @@ class MacOSCompatTests(unittest.TestCase):
             gc.collect()
 
     def test_smoke_test_initializes_gui_and_storage_cleanly(self):
-        module = runpy.run_path(str(Path(__file__).with_name("monitor.pyw")))
+        module = runpy.run_path(str(Path(__file__).resolve().parent.parent / "monitor.pyw"))
         module["run_smoke_test"]()
         gc.collect()
 

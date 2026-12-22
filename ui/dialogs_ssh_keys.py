@@ -8,9 +8,8 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-import exclusive
-import ssh_keys
-from platform_utils import MONO_FONT, UI_FONT
+from core import exclusive, ssh_keys
+from core.platform_utils import MONO_FONT, UI_FONT
 
 class SshKeysDialogsMixin:
     NO_SSH_KEY_LABEL = "（不使用，仅密码登录）"

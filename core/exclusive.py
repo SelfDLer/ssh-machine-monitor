@@ -10,16 +10,15 @@ import tempfile
 from datetime import datetime
 
 import paramiko
-import npu
-import ssh_transport
-from exclusive_scripts import (
+from core import npu, ssh_transport
+from core.exclusive_scripts import (
     build_apply_lock_command,
     build_kick_ssh_command,
     build_preflight_check_command,
     build_restore_command,
     build_stage_backup_command,
 )
-from ssh_transport import (
+from core.ssh_transport import (
     is_auth_timeout_error as _is_auth_timeout_error,
     load_private_key as _load_private_key,
     preferred_auth_key_path,
@@ -243,7 +242,7 @@ def find_matching_private_key(public_keys_text, ssh_dir=None):
 
 
 def default_keys_dir():
-    import storage
+    from core import storage
     return storage.app_data_dir() / "exclusive_keys"
 
 
@@ -364,7 +363,7 @@ def verify_pubkey_login(row, key_path):
 
 
 def check_local_dpapi_ready():
-    import storage
+    from core import storage
     probe = b"exclusive-preflight-probe"
     encrypted = storage.protect(probe)
     decrypted = storage.protect(encrypted, decrypt=True)

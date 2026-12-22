@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-import npu
+from core import npu
 
 
 SAMPLE = """

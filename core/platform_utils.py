@@ -6,7 +6,7 @@ import shlex
 import subprocess
 import sys
 
-import storage
+from core import storage
 
 if os.name == "nt":
     from ctypes import wintypes
