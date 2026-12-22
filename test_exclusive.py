@@ -3,6 +3,7 @@ import gc
 import json
 import runpy
 import shlex
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -785,7 +786,12 @@ class ExclusiveIntegrationTests(unittest.TestCase):
                 with patch.object(module["subprocess"], "Popen") as popen:
                     app.open_powershell_ssh()
                 popen.assert_called_once()
-                self.assertEqual(popen.call_args.args[0], cmd)
+                expected_open_cmd = (
+                    app.build_terminal_ssh_command(app.targets["1"])
+                    if sys.platform == "darwin"
+                    else cmd
+                )
+                self.assertEqual(popen.call_args.args[0], expected_open_cmd)
 
                 # Editing a locked machine to change IP or username must be blocked to preserve local backup.
                 app.edit()
@@ -840,14 +846,26 @@ class ExclusiveIntegrationTests(unittest.TestCase):
                 app.render()
                 self.assertEqual(app.process_table["columns"], ("NPU", "PID", "进程名", "显存 MB", "工作目录"))
                 self.assertFalse(app._process_details_visible)
+                self.assertEqual(len(app.process_panes.panes()), 1)
+                self.assertEqual(str(app.process_details.cget("wrap")), "char")
                 app.process_table.selection_set("0")
                 app.show_process()
                 self.assertTrue(app._process_details_visible)
+                self.assertEqual(len(app.process_panes.panes()), 2)
+                plain = app._format_process_details_plain(app._current_process, machine_addr="10.10.1.2:22")
+                self.assertIn("10.10.1.2:22", plain)
+                self.assertIn("PID 1", plain)
+                # Pop-out resizable detail dialog opens and closes cleanly.
+                dlg = app.open_process_detail_dialog()
+                self.assertIsNotNone(dlg)
+                self.assertTrue(dlg.winfo_exists())
+                dlg.destroy()
                 # Switching to another machine collapses the detail card cleanly.
                 app.table.selection_set("1")
                 app.table.focus("1")
                 app.render()
                 self.assertFalse(app._process_details_visible)
+                self.assertEqual(len(app.process_panes.panes()), 1)
         finally:
             root.destroy()
             gc.collect()

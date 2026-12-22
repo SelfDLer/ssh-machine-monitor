@@ -165,7 +165,11 @@ def format_restore_time_full(value):
 
 def list_local_pubkeys(ssh_dir=None):
     directory = Path(ssh_dir) if ssh_dir else (Path.home() / ".ssh")
-    if not directory.is_dir():
+    try:
+        if not directory.is_dir():
+            return []
+        pub_candidates = list(directory.glob("*.pub"))
+    except OSError:
         return []
     priority = ("id_ed25519.pub", "id_ecdsa.pub", "id_rsa.pub")
 
@@ -182,7 +186,7 @@ def list_local_pubkeys(ssh_dir=None):
         return (4, 0, name)
 
     results = []
-    for candidate in sorted(directory.glob("*.pub"), key=sort_key):
+    for candidate in sorted(pub_candidates, key=sort_key):
         if not candidate.is_file():
             continue
         try:
@@ -279,10 +283,8 @@ def authenticate_transport(transport, user, password, row=None):
 
 
 def default_keys_dir():
-    base = os.environ.get("LOCALAPPDATA")
-    if base:
-        return Path(base) / "MachineMonitor" / "exclusive_keys"
-    return Path.home() / ".machine_monitor" / "exclusive_keys"
+    import storage
+    return storage.app_data_dir() / "exclusive_keys"
 
 
 def _pubkey_fingerprint(public_key_line):
@@ -326,6 +328,11 @@ def generate_temp_keypair(label=None):
 def save_temp_private_key(private_key_pem, directory=None, name=None):
     target_dir = Path(directory) if directory else default_keys_dir()
     target_dir.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(target_dir, 0o700)
+        except OSError:
+            pass
     filename = name or f"exclusive_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(3)}.key"
     path = target_dir / filename
     descriptor, temporary = tempfile.mkstemp(dir=target_dir)
@@ -794,7 +801,9 @@ def check_local_dpapi_ready():
     encrypted = storage.protect(probe)
     decrypted = storage.protect(encrypted, decrypt=True)
     if decrypted != probe:
-        raise RuntimeError("本地 Windows DPAPI 加解密自检失败，无法安全保存本地备份")
+        if os.name == "nt":
+            raise RuntimeError("本地 Windows DPAPI 加解密自检失败，无法安全保存本地备份")
+        raise RuntimeError("本地凭据加密存储自检失败，无法安全保存本地备份")
     cfg_dir = storage.config_path().parent
     cfg_dir.mkdir(parents=True, exist_ok=True)
     if not os.access(cfg_dir, os.W_OK):
