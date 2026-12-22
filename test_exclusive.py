@@ -3,6 +3,7 @@ import gc
 import json
 import runpy
 import shlex
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -785,7 +786,12 @@ class ExclusiveIntegrationTests(unittest.TestCase):
                 with patch.object(module["subprocess"], "Popen") as popen:
                     app.open_powershell_ssh()
                 popen.assert_called_once()
-                self.assertEqual(popen.call_args.args[0], cmd)
+                expected_open_cmd = (
+                    app.build_terminal_ssh_command(app.targets["1"])
+                    if sys.platform == "darwin"
+                    else cmd
+                )
+                self.assertEqual(popen.call_args.args[0], expected_open_cmd)
 
                 # Editing a locked machine to change IP or username must be blocked to preserve local backup.
                 app.edit()

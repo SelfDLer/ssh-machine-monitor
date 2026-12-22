@@ -2,19 +2,24 @@ import base64
 import calendar
 import concurrent.futures
 import ctypes
-from ctypes import wintypes
 import hashlib
 import ipaddress
 import os
 from pathlib import Path
 import queue
+import re
+import shlex
 import socket
 import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
 from datetime import datetime, timedelta
 from tkinter import filedialog, messagebox, ttk
+
+if os.name == "nt":
+    from ctypes import wintypes
 
 import paramiko
 import storage
@@ -24,6 +29,12 @@ import exclusive
 import ssh_keys
 from overview import summarize
 
+IS_WINDOWS = os.name == "nt"
+IS_MACOS = sys.platform == "darwin"
+UI_FONT = "Microsoft YaHei UI" if IS_WINDOWS else ("PingFang SC" if IS_MACOS else "Noto Sans CJK SC")
+MONO_FONT = "Consolas" if IS_WINDOWS else ("Menlo" if IS_MACOS else "DejaVu Sans Mono")
+TERMINAL_MENU_LABEL = "打开 PowerShell 登录" if IS_WINDOWS else "打开终端登录"
+
 
 def fingerprint(key):
     digest = hashlib.sha256(key.asbytes()).digest()
@@ -31,11 +42,32 @@ def fingerprint(key):
 
 
 ERROR_ALREADY_EXISTS = 183
+_CAFFEINATE_PROC = None
 
 
 def acquire_single_instance_lock(name="Local\\AscendMachineMonitorSingleInstance"):
     if os.name != "nt":
-        return None
+        try:
+            import fcntl
+        except ImportError:
+            return None
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(name or "instance")).strip("._") or "instance"
+        try:
+            lock_dir = storage.app_data_dir()
+            lock_dir.mkdir(parents=True, exist_ok=True)
+            lock_path = lock_dir / f".{safe_name}.lock"
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError:
+            return None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return False
+        except OSError:
+            os.close(fd)
+            return None
+        return os.fdopen(fd, "r+")
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
     kernel32.CreateMutexW.restype = wintypes.HANDLE
@@ -51,7 +83,18 @@ def acquire_single_instance_lock(name="Local\\AscendMachineMonitorSingleInstance
 
 
 def release_single_instance_lock(handle):
-    if os.name != "nt" or not handle:
+    if not handle:
+        return
+    if os.name != "nt":
+        try:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+        try:
+            handle.close()
+        except Exception:
+            pass
         return
     try:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -67,8 +110,33 @@ ES_SYSTEM_REQUIRED = 0x00000001
 
 
 def set_prevent_idle_sleep(enabled):
+    global _CAFFEINATE_PROC
     if os.name != "nt":
-        return False
+        if sys.platform != "darwin":
+            return False
+        try:
+            if enabled:
+                if _CAFFEINATE_PROC is None or _CAFFEINATE_PROC.poll() is not None:
+                    _CAFFEINATE_PROC = subprocess.Popen(
+                        ["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                return True
+            if _CAFFEINATE_PROC is not None:
+                try:
+                    _CAFFEINATE_PROC.terminate()
+                    _CAFFEINATE_PROC.wait(timeout=2)
+                except Exception:
+                    try:
+                        _CAFFEINATE_PROC.kill()
+                    except Exception:
+                        pass
+                _CAFFEINATE_PROC = None
+            return True
+        except Exception:
+            return False
     try:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
@@ -80,6 +148,8 @@ def set_prevent_idle_sleep(enabled):
 
 
 class Monitor:
+    TERMINAL_MENU_LABEL = TERMINAL_MENU_LABEL
+
     def __init__(self, root):
         self.root = root
         root.title("Ascend 机器监控 v0.11.1")
@@ -88,17 +158,17 @@ class Monitor:
         self.center_window(root, 1280, 840)
         style = ttk.Style(root)
         style.theme_use("clam")
-        style.configure(".", font=("Microsoft YaHei UI", 10))
+        style.configure(".", font=(UI_FONT, 10))
         style.configure("TFrame", background="#f3f6fa")
         style.configure("TLabel", background="#f3f6fa", foreground="#24354b")
         style.configure("TLabelframe", background="#f3f6fa", bordercolor="#cfdbe8")
-        style.configure("TLabelframe.Label", background="#f3f6fa", foreground="#1f3b5c", font=("Microsoft YaHei UI", 10, "bold"))
+        style.configure("TLabelframe.Label", background="#f3f6fa", foreground="#1f3b5c", font=(UI_FONT, 10, "bold"))
         style.configure("TCheckbutton", background="#f3f6fa", foreground="#24354b")
         style.map("TCheckbutton", background=[("active", "#f3f6fa")])
         style.configure("TRadiobutton", background="#f3f6fa", foreground="#24354b")
         style.map("TRadiobutton", background=[("active", "#f3f6fa")])
         style.configure("TMenubutton", padding=(10, 5), background="#ffffff", borderwidth=1)
-        style.configure("Title.TLabel", font=("Microsoft YaHei UI", 16, "bold"))
+        style.configure("Title.TLabel", font=(UI_FONT, 16, "bold"))
         style.configure("Summary.TLabel", foreground="#526b85")
         style.configure("TButton", padding=(12, 5), background="#ffffff", borderwidth=1)
         style.configure("Primary.TButton", background="#2463ba", foreground="white")
@@ -139,7 +209,7 @@ class Monitor:
         self.selected_label = ttk.Label(toolbar, text="右键选中行操作", style="Summary.TLabel")
         self.selected_label.pack(side="right", padx=(0, 8))
         menu = tk.Menu(root, tearoff=False)
-        menu.add_command(label="打开 PowerShell 登录", command=self.open_powershell_ssh, state="disabled")
+        menu.add_command(label=self.TERMINAL_MENU_LABEL, command=self.open_powershell_ssh, state="disabled")
         menu.add_command(label="重新连接", command=self.reconnect_selected)
         menu.add_command(label="设置所属分组…", command=self.set_groups_dialog)
         menu.add_command(label="管理 / 推送公钥…", command=self.manage_ssh_keys_dialog)
@@ -157,9 +227,10 @@ class Monitor:
         menu.add_command(label="移除机器…", command=self.confirm_remove)
         self.operation_popup = menu
         self.action_busy = False
+        select_hint = "左键拖动 / Cmd / Shift 多选，Cmd+A 全选" if IS_MACOS else "左键拖动 / Ctrl / Shift 多选，Ctrl+A 全选"
         ttk.Label(
             frame,
-            text="自动刷新 · 10 秒  ｜  仅监控当前所选分组  ｜  右键选中行执行操作  ｜  左键拖动 / Ctrl / Shift 多选，Ctrl+A 全选  ｜  点击表头排序，拖动分隔线调高度",
+            text=f"自动刷新 · 10 秒  ｜  仅监控当前所选分组  ｜  右键选中行执行操作  ｜  {select_hint}  ｜  点击表头排序，拖动分隔线调高度",
             style="Summary.TLabel",
             anchor="w",
         ).pack(side="bottom", fill="x", pady=(6, 0))
@@ -202,12 +273,18 @@ class Monitor:
         self.table.bind("<Double-1>", self.open_details)
         self.table.bind("<Control-a>", self.select_all)
         self.table.bind("<Control-A>", self.select_all)
+        if IS_MACOS:
+            self.table.bind("<Command-a>", self.select_all)
+            self.table.bind("<Command-A>", self.select_all)
         self.table.bind("<Button-3>", self.open_context_menu)
+        if IS_MACOS:
+            self.table.bind("<Button-2>", self.open_context_menu)
+            self.table.bind("<Control-Button-1>", self.open_context_menu)
         root.bind_all("<MouseWheel>", self._on_mousewheel)
         root.bind_all("<Shift-MouseWheel>", lambda e: self._on_mousewheel(e, horizontal=True))
         detail_head = ttk.Frame(detail)
         detail_head.pack(fill="x", pady=(0, 4))
-        self.selection_title = ttk.Label(detail_head, text="选择机器查看资源", font=("Microsoft YaHei UI", 11, "bold"))
+        self.selection_title = ttk.Label(detail_head, text="选择机器查看资源", font=(UI_FONT, 11, "bold"))
         self.selection_title.pack(side="left", anchor="n")
         self.resource_status = ttk.Label(detail_head, text="", wraplength=900, style="Summary.TLabel")
         self.resource_status.pack(side="left", padx=(14, 0), anchor="n")
@@ -247,28 +324,28 @@ class Monitor:
         card_header.pack(fill="x")
         card_grip_icon = tk.Label(
             card_header, text="⋮⋮", bg="#edf3fb", fg="#7b96b8",
-            font=("Microsoft YaHei UI", 9, "bold"), cursor="sb_v_double_arrow", padx=2,
+            font=(UI_FONT, 9, "bold"), cursor="sb_v_double_arrow", padx=2,
         )
         card_grip_icon.pack(side="left")
         self.process_details_title = tk.Label(
             card_header, text="", bg="#edf3fb", fg="#153f75",
-            font=("Microsoft YaHei UI", 9, "bold"), anchor="w", cursor="sb_v_double_arrow",
+            font=(UI_FONT, 9, "bold"), anchor="w", cursor="sb_v_double_arrow",
         )
         self.process_details_title.pack(side="left", fill="x", expand=True, padx=(4, 8))
         tk.Button(
             card_header, text="收起 ✕", command=self.hide_process_details,
             bg="#edf3fb", fg="#526b85", activebackground="#dce8f8", activeforeground="#153f75",
-            relief="flat", borderwidth=0, cursor="hand2", font=("Microsoft YaHei UI", 9), padx=6, pady=0,
+            relief="flat", borderwidth=0, cursor="hand2", font=(UI_FONT, 9), padx=6, pady=0,
         ).pack(side="right")
         tk.Button(
             card_header, text="大窗查看 ↗", command=self.open_process_detail_dialog,
             bg="#edf3fb", fg="#2463ba", activebackground="#dce8f8", activeforeground="#153f75",
-            relief="flat", borderwidth=0, cursor="hand2", font=("Microsoft YaHei UI", 9), padx=6, pady=0,
+            relief="flat", borderwidth=0, cursor="hand2", font=(UI_FONT, 9), padx=6, pady=0,
         ).pack(side="right", padx=(0, 2))
         self.process_copy_btn = tk.Button(
             card_header, text="复制", command=self.copy_process_details,
             bg="#edf3fb", fg="#526b85", activebackground="#dce8f8", activeforeground="#153f75",
-            relief="flat", borderwidth=0, cursor="hand2", font=("Microsoft YaHei UI", 9), padx=6, pady=0,
+            relief="flat", borderwidth=0, cursor="hand2", font=(UI_FONT, 9), padx=6, pady=0,
         )
         self.process_copy_btn.pack(side="right", padx=(0, 2))
         for drag_widget in (card_grip, card_header, card_grip_icon, self.process_details_title):
@@ -281,7 +358,7 @@ class Monitor:
         card_body.pack(fill="both", expand=True)
         self.process_details = tk.Text(
             card_body, height=1, wrap="char",
-            font=("Microsoft YaHei UI", 9), bg="#ffffff", fg="#1f2937",
+            font=(UI_FONT, 9), bg="#ffffff", fg="#1f2937",
             relief="flat", borderwidth=0, highlightthickness=0,
             tabs=("82",), spacing1=1, spacing3=2,
         )
@@ -304,7 +381,7 @@ class Monitor:
         self._proc_sash_drag_y = None
         self._proc_sash_drag_start = 0
         self._current_process = None
-        self.raw_text = tk.Text(raw, wrap="none", font=("Consolas", 10), bg="#142338", fg="#d8e8fa", height=8)
+        self.raw_text = tk.Text(raw, wrap="none", font=(MONO_FONT, 10), bg="#142338", fg="#d8e8fa", height=8)
         raw_vscroll = ttk.Scrollbar(raw, orient="vertical", command=self.raw_text.yview)
         raw_vscroll.pack(side="right", fill="y")
         raw_scroll = ttk.Scrollbar(raw, orient="horizontal", command=self.raw_text.xview)
@@ -374,7 +451,12 @@ class Monitor:
         btn_row.grid(row=11, column=0, columnspan=2, sticky="ew", pady=(10, 8))
         ttk.Button(btn_row, text="取消", command=self.entry_window.withdraw).pack(side="left")
         ttk.Button(btn_row, text="保存并连接", style="Primary.TButton", command=self.add).pack(side="right")
-        ttk.Label(form, text="密码使用当前 Windows 账户加密保存", style="Summary.TLabel").grid(row=12, columnspan=2, pady=(2, 0))
+        cred_hint = (
+            "密码使用当前 Windows 账户加密保存"
+            if IS_WINDOWS
+            else ("密码使用当前 macOS 钥匙串加密保存" if IS_MACOS else "密码使用本地加密密钥保存")
+        )
+        ttk.Label(form, text=cred_hint, style="Summary.TLabel").grid(row=12, columnspan=2, pady=(2, 0))
         self.targets = {}
         self.events = queue.Queue()
         self._auto_restore_queue = queue.Queue()
@@ -390,7 +472,8 @@ class Monitor:
             loaded_rows = storage.load()
         except Exception as exc:
             loaded_rows = []
-            messagebox.showerror("读取保存信息失败", f"无法恢复机器信息，请检查配置文件或 Windows 账户。\n{exc}")
+            account_hint = "Windows 账户" if IS_WINDOWS else ("macOS 钥匙串" if IS_MACOS else "本地加密密钥")
+            messagebox.showerror("读取保存信息失败", f"无法恢复机器信息，请检查配置文件或 {account_hint}。\n{exc}")
         if loaded_rows:
             group_meta = storage.load_groups()
             self.defined_groups = list(group_meta.get("groups", []))
@@ -494,7 +577,12 @@ class Monitor:
         if isinstance(target, (ttk.Combobox, ttk.Spinbox)) or "popdown" in str(target).lower():
             return None
 
-        step = -int(delta / 120) if abs(delta) >= 120 else (-1 if delta > 0 else 1)
+        if IS_MACOS and abs(delta) < 120:
+            step = -int(delta)
+            scroll_units = lambda widget: step
+        else:
+            step = -int(delta / 120) if abs(delta) >= 120 else (-1 if delta > 0 else 1)
+            scroll_units = lambda widget: step * (2 if isinstance(widget, tk.Canvas) else 3)
         cur = target
         while cur is not None:
             if isinstance(cur, (ttk.Combobox, ttk.Spinbox)) or "popdown" in str(cur).lower():
@@ -504,7 +592,7 @@ class Monitor:
                     if horizontal:
                         first, last = cur.xview()
                         if last - first < 0.9999:
-                            cur.xview_scroll(step * 3, "units")
+                            cur.xview_scroll(step if (IS_MACOS and abs(delta) < 120) else step * 3, "units")
                             return "break"
                     else:
                         if isinstance(cur, tk.Canvas) and not cur.cget("scrollregion"):
@@ -512,8 +600,7 @@ class Monitor:
                         else:
                             first, last = cur.yview()
                             if last - first < 0.9999:
-                                units = step * (2 if isinstance(cur, tk.Canvas) else 3)
-                                cur.yview_scroll(units, "units")
+                                cur.yview_scroll(scroll_units(cur), "units")
                                 return "break"
                 except tk.TclError:
                     pass
@@ -535,7 +622,7 @@ class Monitor:
             return None
         row_id = self.table.identify_row(event.y)
         self._drag_start_y = event.y
-        self._drag_ctrl = bool(event.state & 0x0004)
+        self._drag_ctrl = bool(event.state & (0x0008 | 0x0004))
         self._drag_base_selection = tuple(self.table.selection()) if self._drag_ctrl else ()
         if region in ("cell", "tree") and row_id:
             self._drag_anchor = row_id
@@ -935,7 +1022,7 @@ class Monitor:
         container = ttk.Frame(dialog, padding=16)
         container.pack(fill="both", expand=True)
 
-        ttk.Label(container, text=f"已选机器 · {len(selected)} 台", font=("Microsoft YaHei UI", 12, "bold")).pack(anchor="w")
+        ttk.Label(container, text=f"已选机器 · {len(selected)} 台", font=(UI_FONT, 12, "bold")).pack(anchor="w")
         preview = ", ".join(f"{self.targets[ident]['target'][0]}:{self.targets[ident]['target'][1]}" for ident in selected[:5])
         if len(selected) > 5:
             preview += f" 等共 {len(selected)} 台"
@@ -1052,7 +1139,7 @@ class Monitor:
         container = ttk.Frame(dialog, padding=16)
         container.pack(fill="both", expand=True)
 
-        ttk.Label(container, text="自定义分组管理", font=("Microsoft YaHei UI", 12, "bold")).pack(anchor="w")
+        ttk.Label(container, text="自定义分组管理", font=(UI_FONT, 12, "bold")).pack(anchor="w")
         ttk.Label(container, text="每台机器可属于多个分组；主页切换分组时仅监控当前分组内的机器。", style="Summary.TLabel").pack(anchor="w", pady=(2, 10))
 
         create_row = ttk.Frame(container)
@@ -1071,7 +1158,7 @@ class Monitor:
 
         list_wrap = ttk.Frame(container)
         list_wrap.pack(fill="both", expand=True)
-        listbox = tk.Listbox(list_wrap, font=("Microsoft YaHei UI", 10), activestyle="none",
+        listbox = tk.Listbox(list_wrap, font=(UI_FONT, 10), activestyle="none",
                              selectbackground="#dbeafe", selectforeground="#153f75", relief="solid", borderwidth=1)
         scroll = ttk.Scrollbar(list_wrap, orient="vertical", command=listbox.yview)
         listbox.configure(yscrollcommand=scroll.set)
@@ -1338,7 +1425,7 @@ class Monitor:
         container = ttk.Frame(dialog, padding=16)
         container.pack(fill="both", expand=True)
 
-        ttk.Label(container, text=f"目标机器 · {len(eligible)} 台已锁定机器", font=("Microsoft YaHei UI", 12, "bold")).pack(anchor="w")
+        ttk.Label(container, text=f"目标机器 · {len(eligible)} 台已锁定机器", font=(UI_FONT, 12, "bold")).pack(anchor="w")
         ttk.Label(
             container,
             text="到达指定年月日与时间后由本程序自动执行恢复；随时可手动点击「一键恢复解锁」或取消定时。",
@@ -1348,7 +1435,7 @@ class Monitor:
 
         list_wrap, list_box = self.make_scrolled_text(
             container, height=5, wrap="word", relief="flat", bg="#eef4fc", fg="#24354b",
-            font=("Microsoft YaHei UI", 9), padx=10, pady=6
+            font=(UI_FONT, 9), padx=10, pady=6
         )
         list_wrap.pack(fill="x", pady=(0, 10))
         existing_dt = None
@@ -1381,9 +1468,10 @@ class Monitor:
             text="恢复成功后若无其他已锁定机器共用，删除对应的本地临时私钥文件",
             variable=cleanup_var,
         ).pack(anchor="w", pady=(0, 6))
+        sleep_os = "Windows" if IS_WINDOWS else ("macOS" if IS_MACOS else "系统")
         ttk.Label(
             container,
-            text="说明：纯本地定时触发（不改动服务器 cron/systemd）。等待期间将自动防止 Windows 空闲睡眠（允许正常息屏）。",
+            text=f"说明：纯本地定时触发（不改动服务器 cron/systemd）。等待期间将自动防止 {sleep_os} 空闲睡眠（允许正常息屏）。",
             style="Summary.TLabel",
             wraplength=560,
         ).pack(anchor="w")
@@ -1640,10 +1728,12 @@ class Monitor:
         folder = Path(path)
         folder.mkdir(parents=True, exist_ok=True)
         try:
-            if os.name == "nt":
+            if IS_WINDOWS:
                 os.startfile(str(folder))
+            elif IS_MACOS:
+                subprocess.Popen(["open", str(folder)])
             else:
-                messagebox.showinfo("密钥目录", str(folder), parent=parent or self.root)
+                subprocess.Popen(["xdg-open", str(folder)])
         except Exception as exc:
             messagebox.showerror("无法打开目录", f"{folder}\n{exc}", parent=parent or self.root)
 
@@ -1687,19 +1777,53 @@ class Monitor:
         )
         return ["powershell.exe", "-NoExit", "-Command", ps_script]
 
+    def build_terminal_ssh_command(self, row):
+        ip, port, user = row["target"]
+        key_path = self.row_ssh_key_path(row, require_exists=True)
+        ssh_parts = ["ssh"]
+        if key_path:
+            ssh_parts.extend(["-i", key_path])
+        if port != 22:
+            ssh_parts.extend(["-p", str(port)])
+        ssh_parts.append(f"{user}@{ip}")
+        ssh_cmd = " ".join(shlex.quote(part) for part in ssh_parts)
+        return [
+            "osascript",
+            "-e", "on run argv",
+            "-e", 'tell application "Terminal"',
+            "-e", "activate",
+            "-e", "do script (item 1 of argv)",
+            "-e", "end tell",
+            "-e", "end run",
+            "--",
+            ssh_cmd,
+        ]
+
     def open_powershell_ssh(self):
         selected = self.table.selection()
+        term_name = "PowerShell" if IS_WINDOWS else "终端"
         if len(selected) != 1:
-            messagebox.showinfo("选择一台机器", "请先选择一台机器，再打开 PowerShell 登录。")
+            messagebox.showinfo("选择一台机器", f"请先选择一台机器，再打开 {term_name} 登录。")
             return
         row = self.targets.get(selected[0])
         if row is None:
             return
-        cmd = self.build_powershell_ssh_command(row)
-        try:
-            subprocess.Popen(cmd, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
-        except OSError as exc:
-            messagebox.showerror("启动 PowerShell 失败", f"无法打开 PowerShell 执行 SSH 登录：\n{exc}")
+        if IS_WINDOWS:
+            cmd = self.build_powershell_ssh_command(row)
+            try:
+                subprocess.Popen(cmd, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+            except OSError as exc:
+                messagebox.showerror("启动 PowerShell 失败", f"无法打开 PowerShell 执行 SSH 登录：\n{exc}")
+        elif IS_MACOS:
+            cmd = self.build_terminal_ssh_command(row)
+            try:
+                subprocess.Popen(cmd)
+            except OSError as exc:
+                messagebox.showerror("启动终端失败", f"无法打开 macOS 终端执行 SSH 登录：\n{exc}")
+        else:
+            ssh_text = self._format_ssh_command(row["target"], self.row_ssh_key_path(row, require_exists=True))
+            self._copy_to_clipboard(ssh_text)
+            messagebox.showinfo("SSH 登录命令已复制", f"已在剪贴板复制以下登录命令，请在终端中粘贴执行：\n\n{ssh_text}")
 
     def manage_ssh_keys_dialog(self):
         selected = self.table.selection()
@@ -1746,7 +1870,7 @@ class Monitor:
 
         header = ttk.Frame(container)
         header.pack(fill="x", pady=(0, 6))
-        ttk.Label(header, text=f"管理 / 推送 SSH 公钥 · 目标 {len(eligible)} 台", font=("Microsoft YaHei UI", 12, "bold")).pack(side="left")
+        ttk.Label(header, text=f"管理 / 推送 SSH 公钥 · 目标 {len(eligible)} 台", font=(UI_FONT, 12, "bold")).pack(side="left")
         ttk.Label(header, text="自动去重 · 不覆盖他人公钥", style="Summary.TLabel").pack(side="right")
 
         skip_notes = []
@@ -1849,7 +1973,7 @@ class Monitor:
         # Mode C: Paste public key
         paste_frame = ttk.Frame(mode_body)
         paste_wrap, paste_box = self.make_scrolled_text(
-            paste_frame, height=2, wrap="word", font=("Consolas", 9), bg="white", fg="#1f2937"
+            paste_frame, height=2, wrap="word", font=(MONO_FONT, 9), bg="white", fg="#1f2937"
         )
         paste_wrap.pack(fill="x", expand=True)
 
@@ -1943,7 +2067,7 @@ class Monitor:
         key_tree.configure(yscrollcommand=key_tree_scroll.set)
         key_tree_scroll.pack(side="right", fill="y")
         key_tree.pack(side="left", fill="both", expand=True)
-        key_tree.tag_configure("local", foreground="#1d4ed8", font=("Microsoft YaHei UI", 9, "bold"))
+        key_tree.tag_configure("local", foreground="#1d4ed8", font=(UI_FONT, 9, "bold"))
         key_tree.tag_configure("other", foreground="#5b6b7d")
 
         # Aggregated remote keys: identity (key_type, key_blob) -> info dict
@@ -2021,7 +2145,7 @@ class Monitor:
 
         # --- Section 3: Execution log ---
         log_wrap, log_box = self.make_scrolled_text(
-            container, height=5, wrap="word", font=("Consolas", 9),
+            container, height=5, wrap="word", font=(MONO_FONT, 9),
             bg="#142338", fg="#d8e8fa", relief="flat", padx=10, pady=8,
         )
         log_wrap.pack(fill="both", expand=True)
@@ -2342,12 +2466,12 @@ class Monitor:
 
         header = ttk.Frame(container)
         header.pack(fill="x", pady=(0, 6))
-        ttk.Label(header, text=f"目标机器 · {len(selected)} 台", font=("Microsoft YaHei UI", 12, "bold")).pack(side="left")
+        ttk.Label(header, text=f"目标机器 · {len(selected)} 台", font=(UI_FONT, 12, "bold")).pack(side="left")
         ttk.Label(header, text="先备份原密码与公钥到本地及远端，再生效锁定", style="Summary.TLabel").pack(side="right")
 
         targets_wrap, targets_box = self.make_scrolled_text(
             container, height=3, wrap="word", relief="flat", bg="#eef4fc", fg="#24354b",
-            font=("Microsoft YaHei UI", 9), padx=10, pady=6
+            font=(UI_FONT, 9), padx=10, pady=6
         )
         targets_wrap.pack(fill="x", pady=(0, 10))
         eligible = []
@@ -2405,7 +2529,7 @@ class Monitor:
         pubkey_hint_label = ttk.Label(custom_header, text=pubkey_hint, style="Summary.TLabel")
         pubkey_hint_label.pack(side="left")
 
-        pubkey_wrap, pubkey_text = self.make_scrolled_text(custom_panel, height=3, wrap="word", font=("Consolas", 9))
+        pubkey_wrap, pubkey_text = self.make_scrolled_text(custom_panel, height=3, wrap="word", font=(MONO_FONT, 9))
 
         def load_pubkey_file():
             chosen = filedialog.askopenfilename(
@@ -2518,13 +2642,13 @@ class Monitor:
         close_btn.pack(side="right", padx=(8, 0))
 
         result_wrap, result = self.make_scrolled_text(
-            container, height=7, wrap="word", state="disabled", font=("Microsoft YaHei UI", 9),
+            container, height=7, wrap="word", state="disabled", font=(UI_FONT, 9),
             bg="#ffffff", fg="#24354b", relief="solid", borderwidth=1, padx=8, pady=6
         )
         result.tag_configure("pass", foreground="#147861")
         result.tag_configure("warn", foreground="#ab5311")
         result.tag_configure("fail", foreground="#b91c1c")
-        result.tag_configure("head", foreground="#1f3b5c", font=("Microsoft YaHei UI", 9, "bold"))
+        result.tag_configure("head", foreground="#1f3b5c", font=(UI_FONT, 9, "bold"))
         result_wrap.pack(fill="both", expand=True)
 
         def on_escape(_event=None):
@@ -2864,12 +2988,12 @@ class Monitor:
 
         header = ttk.Frame(container)
         header.pack(fill="x", pady=(0, 6))
-        ttk.Label(header, text=f"目标机器 · {len(selected)} 台", font=("Microsoft YaHei UI", 12, "bold")).pack(side="left")
+        ttk.Label(header, text=f"目标机器 · {len(selected)} 台", font=(UI_FONT, 12, "bold")).pack(side="left")
         ttk.Label(header, text="整文件还原原始公钥与原始密码，不残留临时密钥", style="Summary.TLabel").pack(side="right")
 
         targets_wrap, targets_box = self.make_scrolled_text(
             container, height=5, wrap="word", relief="flat", bg="#eef4fc", fg="#24354b",
-            font=("Microsoft YaHei UI", 9), padx=10, pady=6
+            font=(UI_FONT, 9), padx=10, pady=6
         )
         targets_wrap.pack(fill="x", pady=(0, 10))
         eligible = []
@@ -2902,7 +3026,7 @@ class Monitor:
         close_btn.pack(side="right", padx=(8, 0))
 
         result_wrap, result = self.make_scrolled_text(
-            container, height=8, wrap="word", state="disabled", font=("Microsoft YaHei UI", 9),
+            container, height=8, wrap="word", state="disabled", font=(UI_FONT, 9),
             bg="#ffffff", fg="#24354b", relief="solid", borderwidth=1, padx=8, pady=6
         )
         result_wrap.pack(fill="both", expand=True)
@@ -3038,7 +3162,7 @@ class Monitor:
         bar = ttk.Frame(container)
         bar.pack(side="bottom", fill="x", pady=(10, 0))
         box_wrap, box = self.make_scrolled_text(
-            container, height=12, wrap="word", font=("Consolas", 10),
+            container, height=12, wrap="word", font=(MONO_FONT, 10),
             bg="#142338", fg="#d8e8fa", relief="flat", padx=12, pady=10
         )
         box_wrap.pack(fill="both", expand=True)
@@ -3093,7 +3217,7 @@ class Monitor:
             return
         rows = [(ident, dict(self.targets[ident])) for ident in selected]
         dialog = self.make_dialog({"wall": "发送通知", "cache": "释放 host 页缓存", "kill": "结束 NPU 进程"}[kind], 760, 600, min_w=680, min_h=520)
-        ttk.Label(dialog, text=f"目标机器 · {len(rows)} 台", font=("Microsoft YaHei UI", 12, "bold")).pack(anchor="w", padx=16, pady=(16, 0))
+        ttk.Label(dialog, text=f"目标机器 · {len(rows)} 台", font=(UI_FONT, 12, "bold")).pack(anchor="w", padx=16, pady=(16, 0))
         targets_wrap, targets = self.make_scrolled_text(dialog, height=6, wrap="word", relief="flat", bg="#eef4fc", fg="#24354b", padx=10, pady=8)
         targets_wrap.pack(fill="both", expand=True, padx=16, pady=10)
         plans = []
@@ -3126,7 +3250,7 @@ class Monitor:
         close_btn = ttk.Button(button_bar, text="取消", command=dialog.destroy)
         close_btn.pack(side="right", padx=(8, 0))
         result_wrap, result = self.make_scrolled_text(
-            dialog, height=7, wrap="word", state="disabled", font=("Microsoft YaHei UI", 9),
+            dialog, height=7, wrap="word", state="disabled", font=(UI_FONT, 9),
             bg="#ffffff", fg="#24354b", relief="solid", borderwidth=1, padx=8, pady=6
         )
         result_wrap.pack(fill="both", expand=True, padx=16, pady=(6, 4))
@@ -3242,8 +3366,8 @@ class Monitor:
 
         table.configure(xscrollcommand=_sync_hscroll)
         table.pack(fill="both", expand=True)
-        table.tag_configure("busy", foreground="#c2410c", background="#fff7ed", font=("Microsoft YaHei UI", 10, "bold"))
-        table.tag_configure("error", foreground="#b91c1c", background="#fef2f2", font=("Microsoft YaHei UI", 10, "bold"))
+        table.tag_configure("busy", foreground="#c2410c", background="#fff7ed", font=(UI_FONT, 10, "bold"))
+        table.tag_configure("error", foreground="#b91c1c", background="#fef2f2", font=(UI_FONT, 10, "bold"))
         table.tag_configure("ok", foreground="#147861")
         table.tag_configure("unknown", foreground="#5b6b7d")
         return table
@@ -3304,7 +3428,7 @@ class Monitor:
         )
         has_locked = any(bool(self.targets[ident].get("exclusive")) for ident in selected)
         for label, enabled in (
-            ("打开 PowerShell 登录", len(names) == 1),
+            (self.TERMINAL_MENU_LABEL, len(names) == 1),
             ("一键恢复解锁…", has_locked),
             ("设置定时恢复…", has_locked),
         ):
@@ -3352,10 +3476,10 @@ class Monitor:
             self.hide_process_details(clear_selection=False)
 
     def _configure_process_detail_tags(self, text_widget, indent=82, font_size=9):
-        text_widget.tag_configure("lbl", foreground="#526b85", font=("Microsoft YaHei UI", font_size, "bold"), lmargin1=2, lmargin2=indent)
-        text_widget.tag_configure("accent", foreground="#1d4ed8", font=("Microsoft YaHei UI", font_size, "bold"), lmargin1=2, lmargin2=indent)
-        text_widget.tag_configure("val", foreground="#1f2937", font=("Microsoft YaHei UI", font_size), lmargin1=2, lmargin2=indent)
-        text_widget.tag_configure("cont", foreground="#334155", font=("Microsoft YaHei UI", font_size), lmargin1=indent, lmargin2=indent)
+        text_widget.tag_configure("lbl", foreground="#526b85", font=(UI_FONT, font_size, "bold"), lmargin1=2, lmargin2=indent)
+        text_widget.tag_configure("accent", foreground="#1d4ed8", font=(UI_FONT, font_size, "bold"), lmargin1=2, lmargin2=indent)
+        text_widget.tag_configure("val", foreground="#1f2937", font=(UI_FONT, font_size), lmargin1=2, lmargin2=indent)
+        text_widget.tag_configure("cont", foreground="#334155", font=(UI_FONT, font_size), lmargin1=indent, lmargin2=indent)
 
     def _populate_process_details_widget(self, text_widget, rows):
         text_widget.configure(state="normal")
@@ -3482,7 +3606,7 @@ class Monitor:
 
         head_bar = ttk.Frame(container)
         head_bar.pack(fill="x", pady=(0, 8))
-        ttk.Label(head_bar, text=f"{addr}  ·  {header}" if addr else header, font=("Microsoft YaHei UI", 11, "bold")).pack(side="left")
+        ttk.Label(head_bar, text=f"{addr}  ·  {header}" if addr else header, font=(UI_FONT, 11, "bold")).pack(side="left")
 
         bottom = ttk.Frame(container)
         bottom.pack(side="bottom", fill="x", pady=(10, 0))
@@ -3500,7 +3624,7 @@ class Monitor:
         box_inner.pack(fill="both", expand=True)
         text = tk.Text(
             box_inner, wrap="char",
-            font=("Microsoft YaHei UI", 10), bg="#ffffff", fg="#1f2937",
+            font=(UI_FONT, 10), bg="#ffffff", fg="#1f2937",
             relief="flat", borderwidth=0, highlightthickness=0,
             tabs=("92",), spacing1=2, spacing3=4,
         )
