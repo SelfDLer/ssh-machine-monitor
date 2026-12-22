@@ -152,7 +152,7 @@ class Monitor:
 
     def __init__(self, root):
         self.root = root
-        root.title("Ascend 机器监控 v0.11.1")
+        root.title("Ascend 机器监控 v0.11.2")
         root.minsize(960, 620)
         root.configure(bg="#f3f6fa")
         self.center_window(root, 1280, 840)
@@ -4331,7 +4331,31 @@ class Monitor:
         self.root.after(200, self.tick)
 
 
+def run_smoke_test():
+    """Verify packaged runtime: Tk/ttk, cryptography/paramiko, and local credential encryption."""
+    probe = b"monitor-smoke-test"
+    assert storage.protect(storage.protect(probe), decrypt=True) == probe
+    orig_load = storage.load
+    orig_load_groups = storage.load_groups
+    storage.load = lambda *a, **kw: []
+    storage.load_groups = lambda *a, **kw: {"groups": [], "active_group": storage.ALL_GROUP}
+    window = tk.Tk()
+    window.withdraw()
+    try:
+        app = Monitor(window)
+        window.update_idletasks()
+        assert app.table is not None
+        assert app.process_panes is not None
+    finally:
+        window.destroy()
+        storage.load = orig_load
+        storage.load_groups = orig_load_groups
+
+
 if __name__ == "__main__":
+    if "--smoke-test" in sys.argv[1:]:
+        run_smoke_test()
+        sys.exit(0)
     mutex_handle = acquire_single_instance_lock()
     if mutex_handle is False:
         temp_root = tk.Tk()

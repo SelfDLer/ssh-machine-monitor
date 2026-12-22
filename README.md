@@ -1,5 +1,17 @@
 # 多机 SSH 连接监控
 
+## v0.11.2 全功能 macOS Apple Silicon（arm64）支持、双平台自动构建与可拉伸进程详情
+
+基于 `v0.11.1`（`main`）在完整保留独占锁定、定时恢复、智能停进程、批量公钥管理与多分组监控等全部功能的前提下，新增全功能 macOS Apple Silicon 原生支持、GitHub Actions 双平台自动发布与进程详情交互升级：
+
+- **全功能 macOS Apple Silicon（arm64）原生支持**：
+  - 凭据存储与加密跨平台化：Windows 继续使用 `%LOCALAPPDATA%\MachineMonitor\` 与 DPAPI；macOS 自动使用 `~/Library/Application Support/MachineMonitor/` 并结合 **macOS 钥匙串（Keychain）+ AES-256-GCM**（复用已有 `cryptography`，零新增依赖）加密保存密码与独占备份（无钥匙串环境自动降级为 `0600` 本地密钥文件）；
+  - 原生交互适配：支持 `Terminal.app` 一键打开 SSH 登录、Finder 打开密钥目录、`fcntl.flock` 单实例锁、`caffeinate -i` 定时恢复防空闲睡眠、`Button-2` / `Ctrl+Click` 右键菜单、`Cmd+A` / `Cmd` 多选、触控板平滑滚轮与 `PingFang SC` / `Menlo` 字体。
+- **Windows + macOS arm64 双平台 GitHub Actions 自动测试、打包与 Release 发布**：
+  - 新增 [.github/workflows/release-build.yml](.github/workflows/release-build.yml) 与本地打包脚本 [build_macos.sh](build_macos.sh)：自动在 `windows-latest`（x64）与 `macos-14`（Apple Silicon arm64，含隔离 Keychain 测试、`lipo -archs` 架构校验、ad-hoc 签名与 `--smoke-test` 打包体启动自检）双端运行测试并构建带 `.sha256` 校验和的 `MachineMonitor-vX.Y.Z.exe`、`MachineMonitor-vX.Y.Z-macos-arm64.dmg` 与 `.zip`；推送 `v*` tag 时自动核验校验和并挂到对应 GitHub Release；
+  - macOS 首次从浏览器下载打开若遇到 Gatekeeper 提示，可在终端执行一次 `xattr -cr /Applications/MachineMonitor-v0.11.2.app` 后正常双击打开。
+- **可拉伸进程详情面板与大窗查看**：进程表与详情卡片升级为可上下拖拽调整高度的分栏面板（支持拖动分隔线、抓手条或蓝色标题栏并自动记忆高度，10 秒刷新保留滚动位置），修复长路径多余空行，新增「复制」与「大窗查看 ↗」（或双击进程行）完整浏览超长命令与容器挂载。本地 **107 项**离线单元测试全部通过。
+
 ## v0.11.1 交互体验、高负载认证超时与公钥自动绑定修复
 
 基于 `v0.11.0` 的使用反馈，针对多机选区交互、高负载认证超时与 SSH 公钥绑定流程进行了修复与优化：
@@ -7,11 +19,7 @@
 - **修复 SSH 批量推送公钥二次 JSON 编码问题与非 root 兼容**：修复 [ssh_keys.py](ssh_keys.py) 调用 `npu.execute(stdin_payload=...)` 时二次序列化导致远端报 `AttributeError: 'str' object has no attribute 'get'` 的问题；同时读写当前登录用户自身的 `~/.ssh/authorized_keys` 不再额外触发非 root `sudo -n`。
 - **添加/编辑机器首次连接“先密码登录，再自动追加公钥”**：添加或编辑机器选择本地私钥时，默认勾选「首次连接先用密码登录，自动追加公钥到远端（去重、不覆盖他人）」，首次确认主机指纹后直接走密码登录并复用同一连接安全追加公钥（绝不覆盖他人公钥），后续轮询直接免密登录；对远端未接受的非独占私钥自动标记回退密码登录，避免每 10 秒重复试错刷屏，并在「连接诊断」中展示最近认证方式与公钥状态。
 - **高负载主机 SSH 握手与认证超时修复**：放宽 SSH 超时（TCP 8 秒 / Banner 20 秒 / 握手 25 秒 / PAM 认证 30 秒），显式校验握手完成状态以消除 Paramiko 超时静默返回引发的 `No existing session`，准确区分握手超时、认证超时与密码错误；同步过滤远端命令报错中的内部阶段标记。
-- **新增 macOS Apple Silicon（arm64）原生支持与自动构建**：
-  - 凭据存储与加密跨平台化：Windows 继续使用 `%LOCALAPPDATA%\MachineMonitor\` 与 DPAPI；macOS 自动使用 `~/Library/Application Support/MachineMonitor/` 并结合 macOS 钥匙串（Keychain）+ AES-256-GCM 加密保存密码与独占备份（无钥匙串环境自动降级 `0600` 本地密钥文件）；
-  - 原生交互适配：支持 `Terminal.app` 一键打开 SSH 登录、Finder 打开密钥目录、`fcntl.flock` 单实例锁、`caffeinate -i` 定时恢复防空闲睡眠、`Button-2` / `Ctrl+Click` 右键菜单、`Cmd+A` / `Cmd` 多选、触控板平滑滚轮与 `PingFang SC` / `Menlo` 字体；
-  - 提供 [build_macos.sh](build_macos.sh) 本地打包脚本与 GitHub Actions（[.github/workflows/build-macos-arm64.yml](.github/workflows/build-macos-arm64.yml)，基于 `macos-14` arm64 运行器）自动运行测试并构建 ad-hoc 签名的 `MachineMonitor-v0.11.1-macos-arm64.dmg` / `.zip`（首次从浏览器下载打开若遇到 Gatekeeper 提示，可在终端执行 `xattr -cr /Applications/MachineMonitor-v0.11.1.app` 后双击打开）。
-- **分组自然排序与更顺手的多选 / 滚动 / 进程详情交互**：分组按自然顺序自动排序（「常用」置前，非数字分组次之，数字分组按数值递增）；支持全局悬停鼠标滚轮滚动、主表鼠标左键拖动多选、点击列表空白处取消选中以及从空白处直接起手拖动多选；进程详情卡片升级为可上下拖拽调整高度的分栏面板（支持拖动分隔线或标题栏并记忆高度），修复长路径额外换行空行，并新增「复制」与「大窗查看 ↗」（或双击进程行）完整浏览超长命令与挂载信息。本地 **106 项**离线单元测试全部通过。
+- **分组自然排序与更顺手的多选/滚动交互**：分组按自然顺序自动排序（「常用」置前，非数字分组次之，数字分组按数值递增）；支持全局悬停鼠标滚轮滚动、主表鼠标左键拖动多选、点击列表空白处取消选中以及从空白处直接起手拖动多选。本地 **102 项**离线单元测试全部通过。
 
 ## v0.11.0 分组监控、安全独占加固、定时恢复、智能停进程与 SSH 公钥管理
 

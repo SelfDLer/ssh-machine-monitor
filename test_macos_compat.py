@@ -107,6 +107,11 @@ class MacOSCompatTests(unittest.TestCase):
             root.destroy()
             gc.collect()
 
+    def test_smoke_test_initializes_gui_and_storage_cleanly(self):
+        module = runpy.run_path(str(Path(__file__).with_name("monitor.pyw")))
+        module["run_smoke_test"]()
+        gc.collect()
+
 
 if __name__ == "__main__":
     unittest.main()

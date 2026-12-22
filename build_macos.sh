@@ -3,7 +3,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-VERSION="${VERSION:-0.11.1}"
+VERSION="${VERSION:-0.11.2}"
 APP_NAME="MachineMonitor-v${VERSION}"
 ARCH="$(uname -m)"
 if [[ "${ARCH}" != "arm64" ]]; then
@@ -23,7 +23,8 @@ fi
 "${PYTHON_BIN}" -c "import platform, tkinter; print('Python:', platform.python_version(), 'Arch:', platform.machine(), 'Tk:', tkinter.TkVersion)"
 
 rm -rf "dist/release/${APP_NAME}.app" "dist/release/${APP_NAME}" \
-       "dist/release/${APP_NAME}-macos-arm64.zip" "dist/release/${APP_NAME}-macos-arm64.dmg"
+       "dist/release/${APP_NAME}-macos-arm64.zip" "dist/release/${APP_NAME}-macos-arm64.zip.sha256" \
+       "dist/release/${APP_NAME}-macos-arm64.dmg" "dist/release/${APP_NAME}-macos-arm64.dmg.sha256"
 
 "${PYTHON_BIN}" -m PyInstaller \
   --noconfirm \
@@ -39,6 +40,7 @@ rm -rf "dist/release/${APP_NAME}.app" "dist/release/${APP_NAME}" \
   monitor.pyw
 
 APP_BUNDLE="dist/release/${APP_NAME}.app"
+APP_EXE="${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
 PLIST="${APP_BUNDLE}/Contents/Info.plist"
 if [[ -f "${PLIST}" ]]; then
   /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "${PLIST}" 2>/dev/null \
@@ -50,15 +52,23 @@ if [[ -f "${PLIST}" ]]; then
 fi
 
 echo "Verifying arm64 binary architecture..."
-lipo -info "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
+file "${APP_EXE}"
+lipo -info "${APP_EXE}"
+test "$(lipo -archs "${APP_EXE}")" = "arm64"
 
 echo "Ad-hoc signing app bundle for Apple Silicon..."
 codesign --force --deep --sign - "${APP_BUNDLE}"
 codesign --verify --deep --strict "${APP_BUNDLE}"
 
+if [[ "${RUN_SMOKE_TEST:-1}" == "1" ]]; then
+  echo "Running packaged binary smoke test..."
+  "${PYTHON_BIN}" -c "import subprocess; subprocess.run(['${APP_EXE}', '--smoke-test'], check=True, timeout=60)"
+fi
+
 ZIP_OUT="dist/release/${APP_NAME}-macos-arm64.zip"
 echo "Packaging ${ZIP_OUT}..."
 ditto -c -k --sequesterRsrc --keepParent "${APP_BUNDLE}" "${ZIP_OUT}"
+(cd dist/release && shasum -a 256 "$(basename "${ZIP_OUT}")" > "$(basename "${ZIP_OUT}").sha256")
 
 DMG_OUT="dist/release/${APP_NAME}-macos-arm64.dmg"
 DMG_STAGE="$(mktemp -d)"
@@ -72,6 +82,7 @@ hdiutil create \
   -ov \
   -format UDZO \
   "${DMG_OUT}"
+(cd dist/release && shasum -a 256 "$(basename "${DMG_OUT}")" > "$(basename "${DMG_OUT}").sha256")
 
 echo "Built macOS arm64 release artifacts:"
 echo "  App: ${APP_BUNDLE}"
