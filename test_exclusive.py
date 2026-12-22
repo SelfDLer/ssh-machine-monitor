@@ -50,7 +50,8 @@ class ExclusiveValidationTests(unittest.TestCase):
         iso_same_day = exclusive.parse_restore_time(2026, 12, 20, 14, 5, now=now)
         self.assertEqual(iso_same_day, "2026-12-20T14:05:00+08:00")
         self.assertEqual(exclusive.format_restore_time_short(iso_same_day, now=now), "14:05")
-        self.assertEqual(exclusive.format_restore_time_full(iso_same_day), "2026-12-20 14:05:00")
+        self.assertEqual(exclusive.format_restore_time_full(iso_same_day, tz=tz), "2026-12-20 14:05:00")
+        self.assertEqual(exclusive.format_restore_time_full(iso_same_day, tz=timezone.utc), "2026-12-20 06:05:00")
 
         iso_next_day = exclusive.parse_restore_time("2026", "12", "21", "08", "00", now=now)
         self.assertEqual(exclusive.format_restore_time_short(iso_next_day, now=now), "12-21 08:00")
