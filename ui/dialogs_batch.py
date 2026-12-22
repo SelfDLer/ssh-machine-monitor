@@ -64,7 +64,8 @@ class BatchDialogsMixin:
                 stream_cb = None if kind == "kill" else (
                     lambda text, host=address: pending.put(f"{host}  {text.strip()}")
                 )
-                output = actions.run(row, remote_command, kind=kind, on_output=stream_cb)
+                with self.borrow_session(ident, keep_on_success=True) as live_transport:
+                    output = actions.run(row, remote_command, kind=kind, on_output=stream_cb, transport=live_transport)
                 if kind == "kill":
                     summary_line, detail_lines = actions.format_kill_result(output)
                     pending.put(f"{address}  {summary_line}")

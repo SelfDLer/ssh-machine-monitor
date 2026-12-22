@@ -464,12 +464,14 @@ class ExclusiveDialogsMixin:
             for ident, row_snapshot in jobs:
                 address = f"{row_snapshot['target'][0]}:{row_snapshot['target'][1]}"
                 try:
-                    report = exclusive.preflight_check_machine(
-                        row_snapshot,
-                        backup_dir=backup_dir,
-                        kick_others=kick_others,
-                        keep_same_ip=keep_same_ip,
-                    )
+                    with self.borrow_session(ident, keep_on_success=True) as live_transport:
+                        report = exclusive.preflight_check_machine(
+                            row_snapshot,
+                            backup_dir=backup_dir,
+                            kick_others=kick_others,
+                            keep_same_ip=keep_same_ip,
+                            transport=live_transport,
+                        )
                 except Exception as exc:
                     failed += 1
                     pending.put(("log", f"✗ [拦截] {address}  前置检查连接/执行失败：{exc}", "fail"))
@@ -521,19 +523,21 @@ class ExclusiveDialogsMixin:
                         pending.put(("rolled_back", machine_id, done_event))
                         done_event.wait(timeout=15)
 
-                    outcome = exclusive.lock_machine(
-                        row_snapshot,
-                        temp_password=temp_password,
-                        public_keys=public_keys,
-                        backup_dir=backup_dir,
-                        kick_others=kick_others,
-                        keep_same_ip=keep_same_ip,
-                        key_mode=selected_mode,
-                        temp_key_path=saved_key_path,
-                        on_output=lambda msg, host=address: pending.put(("log", f"{host}  {msg}", None)),
-                        on_backup_ready=stage_hook,
-                        on_rollback=rollback_hook,
-                    )
+                    with self.borrow_session(ident, keep_on_success=False) as live_transport:
+                        outcome = exclusive.lock_machine(
+                            row_snapshot,
+                            temp_password=temp_password,
+                            public_keys=public_keys,
+                            backup_dir=backup_dir,
+                            kick_others=kick_others,
+                            keep_same_ip=keep_same_ip,
+                            key_mode=selected_mode,
+                            temp_key_path=saved_key_path,
+                            on_output=lambda msg, host=address: pending.put(("log", f"{host}  {msg}", None)),
+                            on_backup_ready=stage_hook,
+                            on_rollback=rollback_hook,
+                            transport=live_transport,
+                        )
                     if auto_restore_at:
                         outcome["backup"]["auto_restore_at"] = auto_restore_at
                         outcome["backup"]["auto_restore_cleanup_key"] = True
@@ -820,10 +824,12 @@ class ExclusiveDialogsMixin:
             for ident, row_snapshot in jobs:
                 address = f"{row_snapshot['target'][0]}:{row_snapshot['target'][1]}"
                 try:
-                    outcome = exclusive.restore_machine(
-                        row_snapshot,
-                        on_output=lambda msg, host=address: pending.put(("log", f"{host}  {msg}")),
-                    )
+                    with self.borrow_session(ident, keep_on_success=False) as live_transport:
+                        outcome = exclusive.restore_machine(
+                            row_snapshot,
+                            on_output=lambda msg, host=address: pending.put(("log", f"{host}  {msg}")),
+                            transport=live_transport,
+                        )
                     done_event = threading.Event()
                     pending.put(("restored", ident, outcome["original_password"], outcome.get("temp_key_path"), delete_temp_keys, done_event))
                     done_event.wait(timeout=15)

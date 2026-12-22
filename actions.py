@@ -508,12 +508,19 @@ def format_kill_result(raw_output):
     return "；".join(parts), list(data.get("details") or [])
 
 
-def run(row, remote_command, kind=None, on_output=None):
-    sock, transport = ssh_transport.open_transport(row, prefer_row_key=True)
+def run(row, remote_command, kind=None, on_output=None, transport=None):
+    label = {"cache": "host 页缓存清理", "wall": "wall 通知", "kill": "结束进程"}.get(kind, "远程命令")
+    timeout = 180 if kind == "cache" else 45
+    if ssh_transport.is_transport_usable(transport):
+        try:
+            return npu.execute(transport, remote_command, timeout=timeout,
+                               label=label, on_output=on_output, elevation=row)
+        except Exception as exc:
+            if not ssh_transport.is_dead_transport_error(exc, transport):
+                raise
+    sock, fresh_transport = ssh_transport.open_transport(row, prefer_row_key=True)
     try:
-        label = {"cache": "host 页缓存清理", "wall": "wall 通知", "kill": "结束进程"}.get(kind, "远程命令")
-        return npu.execute(transport, remote_command, timeout=180 if kind == "cache" else 45,
+        return npu.execute(fresh_transport, remote_command, timeout=timeout,
                            label=label, on_output=on_output, elevation=row)
     finally:
-        transport.close()
-        sock.close()
+        ssh_transport.close_session_pair(sock, fresh_transport)

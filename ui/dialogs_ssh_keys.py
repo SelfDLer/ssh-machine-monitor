@@ -362,10 +362,11 @@ class SshKeysDialogsMixin:
 
             def scan_worker():
                 def scan_one(item):
-                    _ident, r_snap = item
+                    ident, r_snap = item
                     addr = f"{r_snap['target'][0]}:{r_snap['target'][1]}"
                     try:
-                        return addr, ssh_keys.scan_remote_authorized_keys(r_snap, local_keys=local_snapshot), None
+                        with self.borrow_session(ident, keep_on_success=True) as live_transport:
+                            return addr, ssh_keys.scan_remote_authorized_keys(r_snap, local_keys=local_snapshot, transport=live_transport), None
                     except Exception as exc:
                         return addr, None, str(exc)
 
@@ -600,13 +601,15 @@ class SshKeysDialogsMixin:
                     ident, r_snap = item
                     addr = f"{r_snap['target'][0]}:{r_snap['target'][1]}"
                     try:
-                        res = ssh_keys.apply_authorized_keys_change(
-                            r_snap,
-                            add_keys=add_keys_list,
-                            remove_identities=remove_pairs,
-                            verify_new_key_path=verify_priv_path,
-                            on_output=lambda msg: pending.put(("log", f"{addr}  {msg}")),
-                        )
+                        with self.borrow_session(ident, keep_on_success=not bool(bind_priv_path or remove_pairs)) as live_transport:
+                            res = ssh_keys.apply_authorized_keys_change(
+                                r_snap,
+                                add_keys=add_keys_list,
+                                remove_identities=remove_pairs,
+                                verify_new_key_path=verify_priv_path,
+                                on_output=lambda msg: pending.put(("log", f"{addr}  {msg}")),
+                                transport=live_transport,
+                            )
                         bits = []
                         if res["added"]:
                             bits.append(f"新增 {len(res['added'])} 把")

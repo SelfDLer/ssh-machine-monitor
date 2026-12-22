@@ -331,14 +331,18 @@ def authenticate_transport(transport, user, password, row=None):
     )
 
 
-def _open_transport(row, password=None, key_path=None, prefer_row_key=False):
-    return ssh_transport.open_transport(
-        row,
+def _open_transport(row, password=None, key_path=None, prefer_row_key=False, retries=None, on_retry=None):
+    kwargs = dict(
         password=password,
         key_path=key_path,
         prefer_row_key=prefer_row_key,
         key_loader=_load_private_key,
     )
+    if retries is not None:
+        kwargs["retries"] = retries
+    if on_retry is not None:
+        kwargs["on_retry"] = on_retry
+    return ssh_transport.open_transport(row, **kwargs)
 
 
 def verify_password_login(row, password):
@@ -374,7 +378,7 @@ def check_local_dpapi_ready():
         raise RuntimeError(f"本地配置目录不可写：{cfg_dir}")
 
 
-def preflight_check_machine(row, backup_dir=DEFAULT_BACKUP_DIR, kick_others=True, keep_same_ip=False):
+def preflight_check_machine(row, backup_dir=DEFAULT_BACKUP_DIR, kick_others=True, keep_same_ip=False, transport=None):
     clean_backup_dir = validate_backup_dir(backup_dir)
     if row.get("exclusive"):
         return {
@@ -385,13 +389,26 @@ def preflight_check_machine(row, backup_dir=DEFAULT_BACKUP_DIR, kick_others=True
         }
     check_local_dpapi_ready()
     target_user = row["target"][2]
-    sock, transport = _open_transport(row, prefer_row_key=True)
+    cmd = build_preflight_check_command(
+        target_user, clean_backup_dir, kick_others=kick_others, keep_same_ip=keep_same_ip
+    )
+    if ssh_transport.is_transport_usable(transport):
+        try:
+            raw = npu.execute(
+                transport,
+                cmd,
+                timeout=25,
+                label="独占锁定前置只读安全检查",
+                elevation=row,
+            )
+            return json.loads(raw)
+        except Exception as exc:
+            if not ssh_transport.is_dead_transport_error(exc, transport):
+                raise
+    sock, fresh_transport = _open_transport(row, prefer_row_key=True)
     try:
-        cmd = build_preflight_check_command(
-            target_user, clean_backup_dir, kick_others=kick_others, keep_same_ip=keep_same_ip
-        )
         raw = npu.execute(
-            transport,
+            fresh_transport,
             cmd,
             timeout=25,
             label="独占锁定前置只读安全检查",
@@ -399,8 +416,7 @@ def preflight_check_machine(row, backup_dir=DEFAULT_BACKUP_DIR, kick_others=True
         )
         return json.loads(raw)
     finally:
-        transport.close()
-        sock.close()
+        ssh_transport.close_session_pair(sock, fresh_transport)
 
 
 def _build_fallback_payload(exclusive):
@@ -431,6 +447,7 @@ def lock_machine(
     on_output=None,
     on_backup_ready=None,
     on_rollback=None,
+    transport=None,
 ):
     validate_temp_password(temp_password)
     normalized_keys = validate_public_keys(public_keys)
@@ -440,19 +457,39 @@ def lock_machine(
 
     target_user = row["target"][2]
     log = on_output or (lambda _msg: None)
-    log("阶段 1/4：连接服务器并备份原有公钥与密码哈希…")
-    sock, transport = _open_transport(row, prefer_row_key=True)
+    owned_sock = None
+    active_transport = None
+    stage_cmd = build_stage_backup_command(target_user, clean_backup_dir)
+    stage_raw = None
+    if ssh_transport.is_transport_usable(transport):
+        log("阶段 1/4：复用已建立的 SSH 长连接，备份原有公钥与密码哈希…")
+        try:
+            stage_raw = npu.execute(
+                transport,
+                stage_cmd,
+                timeout=30,
+                label="独占锁定（备份原始凭据）",
+                elevation=row,
+            )
+            active_transport = transport
+        except Exception as exc:
+            if not ssh_transport.is_dead_transport_error(exc, transport):
+                raise
+            log("提示：复用连接已失效，正在重新建立 SSH 连接…")
+    if active_transport is None:
+        log("阶段 1/4：连接服务器并备份原有公钥与密码哈希…")
+        owned_sock, active_transport = _open_transport(row, prefer_row_key=True)
     kicked = []
     kept_same_ip = []
     try:
-        stage_cmd = build_stage_backup_command(target_user, clean_backup_dir)
-        stage_raw = npu.execute(
-            transport,
-            stage_cmd,
-            timeout=30,
-            label="独占锁定（备份原始凭据）",
-            elevation=row,
-        )
+        if stage_raw is None:
+            stage_raw = npu.execute(
+                active_transport,
+                stage_cmd,
+                timeout=30,
+                label="独占锁定（备份原始凭据）",
+                elevation=row,
+            )
         stage = json.loads(stage_raw)
         if stage.get("already_locked"):
             raise RuntimeError(
@@ -491,7 +528,7 @@ def lock_machine(
             target_user, clean_backup_dir, kick_others=False, keep_same_ip=False
         )
         npu.execute(
-            transport,
+            active_transport,
             apply_cmd,
             timeout=45,
             label="独占锁定（替换密钥与密码）",
@@ -506,9 +543,9 @@ def lock_machine(
         verify_key_path = matched_auth_key if (matched_auth_key and os.path.isfile(matched_auth_key)) else None
         pubkey_verified = None
         log(
-            "阶段 3/4：正在使用新临时密码与本机私钥验证 SSH 登录（通过后才踢掉其他连接）…"
+            "阶段 3/4：正在使用新临时密码与本机私钥验证 SSH 登录（遇偶发握手超时将自动重试，通过后才踢掉其他连接）…"
             if verify_key_path
-            else "阶段 3/4：正在使用新临时密码验证 SSH 登录（通过后才踢掉其他连接）…"
+            else "阶段 3/4：正在使用新临时密码验证 SSH 登录（遇偶发握手超时将自动重试，通过后才踢掉其他连接）…"
         )
         try:
             verify_password_login(row, temp_password)
@@ -524,7 +561,7 @@ def lock_machine(
             try:
                 rollback_cmd = build_restore_command(target_user, clean_backup_dir)
                 npu.execute(
-                    transport,
+                    active_transport,
                     rollback_cmd,
                     timeout=45,
                     label="独占锁定（自动回滚恢复）",
@@ -546,7 +583,7 @@ def lock_machine(
         if kick_others:
             kick_cmd = build_kick_ssh_command(keep_same_ip=keep_same_ip)
             kick_raw = npu.execute(
-                transport,
+                active_transport,
                 kick_cmd,
                 timeout=30,
                 label="独占锁定（踢掉其他 SSH 连接）",
@@ -556,8 +593,8 @@ def lock_machine(
             kicked = kick_res.get("kicked", [])
             kept_same_ip = kick_res.get("kept_same_ip", [])
     finally:
-        transport.close()
-        sock.close()
+        if owned_sock is not None:
+            ssh_transport.close_session_pair(owned_sock, active_transport)
 
     backup_record["state"] = "locked"
     backup_record["kicked_count"] = len(kicked)
@@ -578,7 +615,7 @@ def lock_machine(
     }
 
 
-def restore_machine(row, on_output=None):
+def restore_machine(row, on_output=None, transport=None):
     exclusive = row.get("exclusive")
     if not exclusive:
         raise RuntimeError("该机器没有本地独占锁定记录")
@@ -590,56 +627,77 @@ def restore_machine(row, on_output=None):
     temp_key_path = exclusive.get("temp_key_path")
     auth_key_path = exclusive.get("auth_key_path")
     log = on_output or (lambda _msg: None)
-    log("阶段 1/3：连接服务器准备恢复原始公钥与密码…")
+    restore_cmd = build_restore_command(target_user, backup_root)
+    fallback_payload = _build_fallback_payload(exclusive)
+    redactions = (original_password, temp_password, row.get("password", ""), exclusive.get("shadow_hash", ""))
 
-    key_candidates = []
-    for candidate in (temp_key_path, auth_key_path):
-        if candidate and candidate not in key_candidates and os.path.isfile(candidate):
-            key_candidates.append(candidate)
-
-    password_candidates = []
-    for candidate in (row.get("password"), temp_password, original_password):
-        if candidate and candidate not in password_candidates:
-            password_candidates.append(candidate)
-
-    sock = transport = None
-    last_error = None
-    for kp in key_candidates:
+    res = None
+    if ssh_transport.is_transport_usable(transport):
+        log("阶段 1/3：复用已建立的 SSH 长连接准备恢复原始公钥与密码…")
         try:
-            log("优先使用本机私钥连接恢复（避免受 pam_faillock 密码锁定影响）…")
-            sock, transport = _open_transport(row, key_path=kp)
-            break
+            log("阶段 2/3：正在恢复原始 authorized_keys 与原始密码，并清理远端备份…")
+            raw = npu.execute(
+                transport,
+                restore_cmd,
+                timeout=45,
+                label="恢复解锁（还原密钥与密码）",
+                elevation=row,
+                stdin_payload=fallback_payload,
+                redact_secrets=redactions,
+            )
+            res = json.loads(raw)
         except Exception as exc:
-            last_error = exc
-    if transport is None:
-        if key_candidates:
-            log("本机私钥认证未通过，回退至密码连接恢复…")
-        for secret in password_candidates:
+            if not ssh_transport.is_dead_transport_error(exc, transport):
+                raise
+            log("提示：复用连接已失效，正在重新建立 SSH 连接以恢复…")
+
+    if res is None:
+        log("阶段 1/3：连接服务器准备恢复原始公钥与密码…")
+        key_candidates = []
+        for candidate in (temp_key_path, auth_key_path):
+            if candidate and candidate not in key_candidates and os.path.isfile(candidate):
+                key_candidates.append(candidate)
+
+        password_candidates = []
+        for candidate in (row.get("password"), temp_password, original_password):
+            if candidate and candidate not in password_candidates:
+                password_candidates.append(candidate)
+
+        sock = fresh_transport = None
+        last_error = None
+        for kp in key_candidates:
             try:
-                sock, transport = _open_transport(row, password=secret)
+                log("优先使用本机私钥连接恢复（避免受 pam_faillock 密码锁定影响）…")
+                sock, fresh_transport = _open_transport(row, key_path=kp)
                 break
             except Exception as exc:
                 last_error = exc
-    if transport is None:
-        raise RuntimeError(f"无法连接服务器以恢复：{last_error}")
+        if fresh_transport is None:
+            if key_candidates:
+                log("本机私钥认证未通过，回退至密码连接恢复…")
+            for secret in password_candidates:
+                try:
+                    sock, fresh_transport = _open_transport(row, password=secret)
+                    break
+                except Exception as exc:
+                    last_error = exc
+        if fresh_transport is None:
+            raise RuntimeError(f"无法连接服务器以恢复：{last_error}")
 
-    try:
-        restore_cmd = build_restore_command(target_user, backup_root)
-        fallback_payload = _build_fallback_payload(exclusive)
-        log("阶段 2/3：正在恢复原始 authorized_keys 与原始密码，并清理远端备份…")
-        raw = npu.execute(
-            transport,
-            restore_cmd,
-            timeout=45,
-            label="恢复解锁（还原密钥与密码）",
-            elevation=row,
-            stdin_payload=fallback_payload,
-            redact_secrets=(original_password, temp_password, row.get("password", ""), exclusive.get("shadow_hash", "")),
-        )
-        res = json.loads(raw)
-    finally:
-        transport.close()
-        sock.close()
+        try:
+            log("阶段 2/3：正在恢复原始 authorized_keys 与原始密码，并清理远端备份…")
+            raw = npu.execute(
+                fresh_transport,
+                restore_cmd,
+                timeout=45,
+                label="恢复解锁（还原密钥与密码）",
+                elevation=row,
+                stdin_payload=fallback_payload,
+                redact_secrets=redactions,
+            )
+            res = json.loads(raw)
+        finally:
+            ssh_transport.close_session_pair(sock, fresh_transport)
 
     verified = False
     verify_error = None

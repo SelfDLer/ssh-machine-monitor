@@ -2,8 +2,13 @@ import base64
 import hashlib
 import os
 import socket
+import time
 
 import paramiko
+
+DEFAULT_KEEPALIVE_INTERVAL = 30
+DEFAULT_CONNECT_RETRIES = 3
+DEFAULT_RETRY_BASE_DELAY = 1.5
 
 
 def host_key_fingerprint(key):
@@ -27,6 +32,78 @@ def preferred_auth_key_path(row):
 
 def is_auth_timeout_error(exc):
     return "timeout" in str(exc or "").lower()
+
+
+def is_transient_connect_error(exc):
+    """Return True only for transient handshake/banner/timeout/drop errors safe to retry.
+
+    Real authentication failures (wrong password / rejected key), host-key mismatches,
+    passphrase-protected keys, and ConnectionRefusedError are NEVER retried.
+    """
+    if isinstance(exc, (ConnectionRefusedError, paramiko.PasswordRequiredException, paramiko.BadAuthenticationType)):
+        return False
+    if isinstance(exc, paramiko.AuthenticationException):
+        return is_auth_timeout_error(exc)
+    if isinstance(exc, (TimeoutError, socket.timeout, EOFError, ConnectionResetError, BrokenPipeError)):
+        return True
+    if isinstance(exc, paramiko.SSHException):
+        low = str(exc or "").lower()
+        return any(
+            token in low
+            for token in (
+                "banner",
+                "timeout",
+                "timed out",
+                "no existing session",
+                "connection reset",
+                "eof",
+                "reading ssh protocol",
+            )
+        )
+    return False
+
+
+def is_transport_usable(transport):
+    if transport is None:
+        return False
+    try:
+        return bool(transport.is_active() and transport.is_authenticated())
+    except Exception:
+        return False
+
+
+def is_dead_transport_error(exc, transport=None):
+    if transport is not None and not is_transport_usable(transport):
+        return True
+    if isinstance(exc, (EOFError, ConnectionResetError, BrokenPipeError, paramiko.SSHException)):
+        if isinstance(exc, (paramiko.AuthenticationException, paramiko.BadAuthenticationType)):
+            return False
+        return True
+    if isinstance(exc, OSError) and not isinstance(exc, (TimeoutError, socket.timeout)):
+        return True
+    return False
+
+
+def close_session_pair(sock, transport):
+    if transport is not None:
+        try:
+            transport.close()
+        except Exception:
+            pass
+    if sock is not None:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+def enable_keepalive(transport, interval=DEFAULT_KEEPALIVE_INTERVAL):
+    setter = getattr(transport, "set_keepalive", None)
+    if callable(setter) and interval:
+        try:
+            setter(interval)
+        except Exception:
+            pass
 
 
 def load_private_key(key_path):
@@ -93,7 +170,7 @@ def authenticate_transport(transport, user, password, row=None, key_loader=None)
     return "password"
 
 
-def open_transport(row, password=None, key_path=None, prefer_row_key=False, key_loader=None):
+def _open_transport_once(row, password=None, key_path=None, prefer_row_key=False, key_loader=None):
     ip, port, user = row["target"]
     secret = row["password"] if password is None else password
     loader = key_loader or load_private_key
@@ -132,6 +209,7 @@ def open_transport(row, password=None, key_path=None, prefer_row_key=False, key_
                 raise
             if not transport.is_authenticated():
                 raise RuntimeError("SSH 认证失败")
+            enable_keepalive(transport)
             return sock, transport
         except Exception:
             transport.close()
@@ -139,3 +217,36 @@ def open_transport(row, password=None, key_path=None, prefer_row_key=False, key_
     except Exception:
         sock.close()
         raise
+
+
+def open_transport(
+    row,
+    password=None,
+    key_path=None,
+    prefer_row_key=False,
+    key_loader=None,
+    retries=DEFAULT_CONNECT_RETRIES,
+    retry_delay=DEFAULT_RETRY_BASE_DELAY,
+    on_retry=None,
+):
+    attempts = max(1, int(retries or 1))
+    for attempt in range(1, attempts + 1):
+        try:
+            return _open_transport_once(
+                row,
+                password=password,
+                key_path=key_path,
+                prefer_row_key=prefer_row_key,
+                key_loader=key_loader,
+            )
+        except Exception as exc:
+            if attempt >= attempts or not is_transient_connect_error(exc):
+                raise
+            if on_retry is not None:
+                try:
+                    on_retry(attempt, attempts, exc)
+                except Exception:
+                    pass
+            delay = max(0.0, float(retry_delay)) * attempt
+            if delay > 0:
+                time.sleep(delay)

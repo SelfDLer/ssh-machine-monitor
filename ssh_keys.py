@@ -12,6 +12,7 @@ from pathlib import Path
 
 import paramiko
 
+import ssh_transport
 import exclusive
 import npu
 
@@ -578,7 +579,7 @@ print(json.dumps({
     return "python3 -c " + shlex.quote(script)
 
 
-def scan_remote_authorized_keys(row, local_keys=None):
+def scan_remote_authorized_keys(row, local_keys=None, transport=None):
     """Read-only scan of remote ~/.ssh/authorized_keys matched against local ~/.ssh keys."""
     if not row.get("key"):
         raise RuntimeError("主机指纹尚未确认，请先在主界面完成首次连接并确认指纹")
@@ -590,14 +591,22 @@ def scan_remote_authorized_keys(row, local_keys=None):
 
     target_user = row["target"][2]
     exec_ctx = {"password": row.get("password", "")}
-    sock, transport = exclusive._open_transport(row, prefer_row_key=True)
-    try:
-        cmd = build_scan_authorized_keys_command(target_user)
-        raw = npu.execute(transport, cmd, timeout=25, label="扫描远端公钥", elevation=exec_ctx)
-        data = json.loads(raw)
-    finally:
-        transport.close()
-        sock.close()
+    cmd = build_scan_authorized_keys_command(target_user)
+    data = None
+    if ssh_transport.is_transport_usable(transport):
+        try:
+            raw = npu.execute(transport, cmd, timeout=25, label="扫描远端公钥", elevation=exec_ctx)
+            data = json.loads(raw)
+        except Exception as exc:
+            if not ssh_transport.is_dead_transport_error(exc, transport):
+                raise
+    if data is None:
+        sock, fresh_transport = exclusive._open_transport(row, prefer_row_key=True)
+        try:
+            raw = npu.execute(fresh_transport, cmd, timeout=25, label="扫描远端公钥", elevation=exec_ctx)
+            data = json.loads(raw)
+        finally:
+            ssh_transport.close_session_pair(sock, fresh_transport)
 
     entries = []
     matched_local = []
@@ -637,6 +646,7 @@ def apply_authorized_keys_change(
     remove_identities=(),
     verify_new_key_path=None,
     on_output=None,
+    transport=None,
 ):
     """Safely append and/or replace targeted keys in remote ~/.ssh/authorized_keys.
 
@@ -691,12 +701,21 @@ def apply_authorized_keys_change(
     total_keys = 0
 
     exec_ctx = {"password": row.get("password", "")}
-    sock, transport = exclusive._open_transport(row, prefer_row_key=True)
+    owned_sock = None
+    active_transport = transport if ssh_transport.is_transport_usable(transport) else None
+    if active_transport is None:
+        owned_sock, active_transport = exclusive._open_transport(row, prefer_row_key=True)
     try:
         if normalized_add:
             log("阶段 1：正在安全追加新公钥（自动去重，不覆盖他人公钥）…")
             payload = {"add_keys": normalized_add, "remove_identities": []}
-            raw = npu.execute(transport, cmd, timeout=30, label="写入公钥", elevation=exec_ctx, stdin_payload=payload)
+            try:
+                raw = npu.execute(active_transport, cmd, timeout=30, label="写入公钥", elevation=exec_ctx, stdin_payload=payload)
+            except Exception as exc:
+                if owned_sock is not None or not ssh_transport.is_dead_transport_error(exc, active_transport):
+                    raise
+                owned_sock, active_transport = exclusive._open_transport(row, prefer_row_key=True)
+                raw = npu.execute(active_transport, cmd, timeout=30, label="写入公钥", elevation=exec_ctx, stdin_payload=payload)
             res1 = json.loads(raw)
             added = list(res1.get("added") or [])
             already_present = list(res1.get("already_present") or [])
@@ -718,13 +737,19 @@ def apply_authorized_keys_change(
             step_label = "阶段 3：新公钥验证通过，正在精准移除勾选的旧公钥…" if normalized_add else "正在精准移除勾选的旧公钥…"
             log(step_label)
             payload2 = {"add_keys": [], "remove_identities": clean_remove}
-            raw2 = npu.execute(transport, cmd, timeout=30, label="移除旧公钥", elevation=exec_ctx, stdin_payload=payload2)
+            try:
+                raw2 = npu.execute(active_transport, cmd, timeout=30, label="移除旧公钥", elevation=exec_ctx, stdin_payload=payload2)
+            except Exception as exc:
+                if normalized_add or owned_sock is not None or not ssh_transport.is_dead_transport_error(exc, active_transport):
+                    raise
+                owned_sock, active_transport = exclusive._open_transport(row, prefer_row_key=True)
+                raw2 = npu.execute(active_transport, cmd, timeout=30, label="移除旧公钥", elevation=exec_ctx, stdin_payload=payload2)
             res2 = json.loads(raw2)
             removed = list(res2.get("removed") or [])
             total_keys = int(res2.get("total_keys") or 0)
     finally:
-        transport.close()
-        sock.close()
+        if owned_sock is not None:
+            ssh_transport.close_session_pair(owned_sock, active_transport)
 
     return {
         "ok": True,

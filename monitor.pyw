@@ -1,3 +1,4 @@
+import contextlib
 import ipaddress
 import os
 import queue
@@ -146,7 +147,7 @@ class Monitor(
         select_hint = "左键拖动 / Cmd / Shift 多选，Cmd+A 全选" if IS_MACOS else "左键拖动 / Ctrl / Shift 多选，Ctrl+A 全选"
         ttk.Label(
             frame,
-            text=f"自动刷新 · 10 秒  ｜  仅监控当前所选分组  ｜  右键选中行执行操作  ｜  {select_hint}  ｜  点击表头排序，拖动分隔线调高度",
+            text=f"自动刷新 · 10 秒（长连接保持）  ｜  仅监控当前所选分组  ｜  右键选中行执行操作  ｜  {select_hint}  ｜  点击表头排序，拖动分隔线调高度",
             style="Summary.TLabel",
             anchor="w",
         ).pack(side="bottom", fill="x", pady=(6, 0))
@@ -313,11 +314,109 @@ class Monitor(
         self._auto_restore_running = False
         self._sleep_prevented = False
         self._last_schedule_notice = ""
+        self._sessions = {}
+        self._sessions_lock = threading.Lock()
         self.sequence = 0
         self.editing = None
         self.defined_groups = []
         self.active_group = storage.ALL_GROUP
         self._group_display_map = {}
+
+    def _session_auth_sig(self, row_like, target, password, known):
+        info = (row_like or {}).get("exclusive") or {}
+        is_locked = bool(info)
+        auto_push = bool((not is_locked) and (row_like or {}).get("auto_push_ssh_key"))
+        pref_key = None if auto_push else exclusive.preferred_auth_key_path(row_like)
+        return (target, password, known, is_locked, pref_key, auto_push)
+
+    def _checkout_session(self, ident, auth_sig=None):
+        sessions = getattr(self, "_sessions", None)
+        lock = getattr(self, "_sessions_lock", None)
+        if sessions is None or lock is None:
+            return None
+        with lock:
+            session = sessions.pop(ident, None)
+        if session is None:
+            return None
+        if auth_sig is not None and session.get("auth_sig") != auth_sig:
+            ssh_transport.close_session_pair(session.get("sock"), session.get("transport"))
+            return None
+        if not ssh_transport.is_transport_usable(session.get("transport")):
+            ssh_transport.close_session_pair(session.get("sock"), session.get("transport"))
+            return None
+        return session
+
+    def _checkin_session(self, ident, session, expected_generation=None):
+        if session is None:
+            return False
+        sessions = getattr(self, "_sessions", None)
+        lock = getattr(self, "_sessions_lock", None)
+        targets = getattr(self, "targets", None)
+        if sessions is None or lock is None or targets is None:
+            ssh_transport.close_session_pair(session.get("sock"), session.get("transport"))
+            return False
+        row = targets.get(ident)
+        keep = (
+            row is not None
+            and (expected_generation is None or row.get("generation", 0) == expected_generation)
+            and self.is_in_active_group(row)
+            and not row.get("paused")
+            and not row.get("exclusive_busy")
+            and ssh_transport.is_transport_usable(session.get("transport"))
+            and session.get("auth_sig") == self._session_auth_sig(row, row["target"], row["password"], row.get("key"))
+        )
+        if not keep:
+            ssh_transport.close_session_pair(session.get("sock"), session.get("transport"))
+            return False
+        displaced = None
+        with lock:
+            displaced = sessions.get(ident)
+            sessions[ident] = session
+        if displaced is not None and displaced is not session:
+            ssh_transport.close_session_pair(displaced.get("sock"), displaced.get("transport"))
+        return True
+
+    def _close_session(self, ident):
+        sessions = getattr(self, "_sessions", None)
+        lock = getattr(self, "_sessions_lock", None)
+        if sessions is None or lock is None:
+            return
+        with lock:
+            session = sessions.pop(ident, None)
+        if session is not None:
+            ssh_transport.close_session_pair(session.get("sock"), session.get("transport"))
+
+    def _close_all_sessions(self):
+        sessions = getattr(self, "_sessions", None)
+        lock = getattr(self, "_sessions_lock", None)
+        if sessions is None or lock is None:
+            return
+        with lock:
+            items = list(sessions.values())
+            sessions.clear()
+        for session in items:
+            ssh_transport.close_session_pair(session.get("sock"), session.get("transport"))
+
+    @contextlib.contextmanager
+    def borrow_session(self, ident, keep_on_success=True):
+        row = getattr(self, "targets", {}).get(ident)
+        auth_sig = (
+            self._session_auth_sig(row, row["target"], row["password"], row.get("key"))
+            if row is not None and row.get("key")
+            else None
+        )
+        session = self._checkout_session(ident, auth_sig=auth_sig) if auth_sig is not None else None
+        transport = session["transport"] if session is not None else None
+        ok = False
+        try:
+            yield transport
+            ok = True
+        finally:
+            if session is not None:
+                if ok and keep_on_success and ssh_transport.is_transport_usable(transport):
+                    self._checkin_session(ident, session)
+                else:
+                    ssh_transport.close_session_pair(session.get("sock"), transport)
 
     def _load_saved_state(self):
         try:
@@ -358,6 +457,7 @@ class Monitor(
         if self._sleep_prevented:
             set_prevent_idle_sleep(False)
             self._sleep_prevented = False
+        self._close_all_sessions()
         self.root.destroy()
 
     def center_window(self, window, width, height, parent=None, fit_content=False):
@@ -615,6 +715,7 @@ class Monitor(
                     row["due"] = 0
             else:
                 row["due"] = float("inf")
+                self._close_session(ident)
         self.persist_groups()
         self.rebuild_table(keep_selection=True)
 
@@ -664,6 +765,7 @@ class Monitor(
                 busy_skipped += 1
                 continue
             # Supersede any slow or hung in-flight probe so reconnect reacts immediately.
+            self._close_session(ident)
             row["generation"] = row.get("generation", 0) + 1
             row["in_flight"] = False
             row["paused"] = False
@@ -770,7 +872,11 @@ class Monitor(
             failed = 0
             for ident, row_snapshot, cleanup_key in job_list:
                 try:
-                    outcome = exclusive.restore_machine(row_snapshot)
+                    with self.borrow_session(ident, keep_on_success=False) as live_transport:
+                        if live_transport is not None:
+                            outcome = exclusive.restore_machine(row_snapshot, transport=live_transport)
+                        else:
+                            outcome = exclusive.restore_machine(row_snapshot)
                     done_event = threading.Event()
                     self._auto_restore_queue.put((
                         "restored",
@@ -1181,6 +1287,12 @@ class Monitor(
             lines.append("\n最近登录认证：SSH 私钥免密登录")
         elif auth_method == "password":
             lines.append("\n最近登录认证：密码登录")
+        if row.get("connection_status") == "连接成功":
+            reuse_count = int(row.get("session_reuse_count") or 0)
+            if row.get("session_reused") and reuse_count > 0:
+                lines.append(f"连接模式：SSH 长连接保持中（已复用 {reuse_count} 次，无需重复握手）")
+            else:
+                lines.append("连接模式：SSH 长连接已建立（后续 10 秒采集自动复用）")
         cfg_key = row.get("ssh_key_path", "")
         active_key = self.row_ssh_key_path(row, require_exists=False)
         if row.get("exclusive") and active_key:
@@ -1237,6 +1349,7 @@ class Monitor(
                     parent=self.entry_window,
                 )
                 return
+            self._close_session(ident)
             old = self.targets.pop(ident)
             if old["target"][:2] == target[:2]:
                 key = old["key"]
@@ -1262,6 +1375,7 @@ class Monitor(
 
     def remove(self):
         for ident in self.table.selection():
+            self._close_session(ident)
             self.targets.pop(ident, None)
             if self.table.exists(ident):
                 self.table.delete(ident)
@@ -1279,9 +1393,60 @@ class Monitor(
         probe_row = dict(elevation) if elevation is not None else None
         was_key_rejected = bool((elevation or {}).get("ssh_key_rejected"))
         probe_meta = {}
+        use_pool = hasattr(self, "_sessions") and hasattr(self, "_sessions_lock") and known is not None
+        auth_sig = self._session_auth_sig(probe_row, target, password, known) if use_pool else None
+
+        def collect_on(transport, reused=False):
+            nonlocal resources, resource_status
+            try:
+                resources = npu.collect(transport, elevation=probe_row)
+                resource_status = resources["warning"] or f"采集成功 · {len(resources['devices'])} 个设备单元 · {len(resources['processes'])} 条占用记录"
+                return "ok"
+            except npu.SudoError as exc:
+                resource_status = f"NPU 采集权限不足（SSH 已连接）：{exc}"
+                return "keep"
+            except TimeoutError as exc:
+                resource_status = f"NPU 采集超时（SSH 已连接）：{exc}"
+                if ssh_transport.is_transport_usable(transport) and (probe_row or {}).get("npu_timeouts", 0) < 2:
+                    return "keep"
+                return "drop"
+            except Exception as exc:
+                if reused and ssh_transport.is_dead_transport_error(exc, transport):
+                    return "reconnect"
+                resource_status = f"NPU 采集失败（SSH 已连接）：{exc}"
+                return "keep" if ssh_transport.is_transport_usable(transport) else "drop"
+
         try:
-            with socket.create_connection((ip, port), timeout=8) as sock:
-                with paramiko.Transport(sock) as transport:
+            reused_handled = False
+            if use_pool:
+                cached = self._checkout_session(ident, auth_sig=auth_sig)
+                if cached is not None:
+                    cached_transport = cached["transport"]
+                    outcome = collect_on(cached_transport, reused=True)
+                    if outcome == "reconnect":
+                        ssh_transport.close_session_pair(cached.get("sock"), cached_transport)
+                    else:
+                        reuse_count = int(cached.get("reuse_count") or 0) + 1
+                        cached["reuse_count"] = reuse_count
+                        if cached.get("auth_method"):
+                            probe_meta["auth_method"] = cached["auth_method"]
+                        probe_meta["session_reused"] = True
+                        probe_meta["session_reuse_count"] = reuse_count
+                        if outcome in ("ok", "keep"):
+                            self._checkin_session(ident, cached, expected_generation=generation)
+                        else:
+                            ssh_transport.close_session_pair(cached.get("sock"), cached_transport)
+                        reused_handled = True
+
+            if not reused_handled:
+                sock_cm = socket.create_connection((ip, port), timeout=8)
+                sock = sock_cm.__enter__()
+                keep_open = False
+                transport = None
+                transport_cm = None
+                try:
+                    transport_cm = paramiko.Transport(sock)
+                    transport = transport_cm.__enter__()
                     exclusive.start_ssh_client(transport)
                     actual = transport.get_remote_server_key()
                     if known is None:
@@ -1293,7 +1458,10 @@ class Monitor(
                         if not transport.is_authenticated():
                             status, pause = "连接失败：需要额外认证", False
                         else:
+                            ssh_transport.enable_keepalive(transport)
                             probe_meta["auth_method"] = auth_method
+                            probe_meta["session_reused"] = False
+                            probe_meta["session_reuse_count"] = 0
                             if probe_row is not None and not probe_row.get("exclusive"):
                                 if probe_row.get("auto_push_ssh_key") and probe_row.get("ssh_key_path"):
                                     try:
@@ -1323,15 +1491,33 @@ class Monitor(
                                     probe_meta["key_status_note"] = (
                                         "远端未接受所选私钥（可能尚未推送或 sshd 禁止公钥登录），已回退密码登录；可右键「管理 / 推送公钥…」处理"
                                     )
+                            outcome = collect_on(transport, reused=False)
+                            if (
+                                use_pool
+                                and outcome in ("ok", "keep")
+                                and not probe_meta.get("auto_push_done")
+                                and ssh_transport.is_transport_usable(transport)
+                            ):
+                                session = {
+                                    "sock": sock,
+                                    "transport": transport,
+                                    "auth_sig": auth_sig,
+                                    "auth_method": auth_method,
+                                    "reuse_count": 0,
+                                }
+                                self._checkin_session(ident, session, expected_generation=generation)
+                                keep_open = True
+                finally:
+                    if not keep_open:
+                        if transport_cm is not None:
                             try:
-                                resources = npu.collect(transport, elevation=probe_row)
-                                resource_status = resources["warning"] or f"采集成功 · {len(resources['devices'])} 个设备单元 · {len(resources['processes'])} 条占用记录"
-                            except npu.SudoError as exc:
-                                resource_status = f"NPU 采集权限不足（SSH 已连接）：{exc}"
-                            except TimeoutError as exc:
-                                resource_status = f"NPU 采集超时（SSH 已连接）：{exc}"
-                            except Exception as exc:
-                                resource_status = f"NPU 采集失败（SSH 已连接）：{exc}"
+                                transport_cm.__exit__(None, None, None)
+                            except Exception:
+                                ssh_transport.close_session_pair(None, transport)
+                        try:
+                            sock_cm.__exit__(None, None, None)
+                        except Exception:
+                            ssh_transport.close_session_pair(sock, None)
         except paramiko.BadAuthenticationType as exc:
             status, pause = "认证失败：服务器不支持密码登录，允许方式 " + ", ".join(exc.allowed_types), False
         except paramiko.AuthenticationException as exc:
@@ -1394,6 +1580,10 @@ class Monitor(
                     row["key_status_note"] = probe_meta["key_status_note"]
                 if "auth_method" in probe_meta:
                     row["last_auth_method"] = probe_meta["auth_method"]
+                if "session_reused" in probe_meta:
+                    row["session_reused"] = bool(probe_meta["session_reused"])
+                if "session_reuse_count" in probe_meta:
+                    row["session_reuse_count"] = int(probe_meta["session_reuse_count"] or 0)
             if row.get("proc_password_failed", False) != row["proc_password_blocked"].is_set():
                 row["proc_password_failed"] = row["proc_password_blocked"].is_set()
                 meta_persisted = True
@@ -1432,6 +1622,8 @@ class Monitor(
             else:
                 display_status = "已暂停" if pause else "准备连接"
             row["paused"] = pause
+            if pause:
+                self._close_session(ident)
             if previous != (row["failures"], row["paused"]):
                 self.persist()
             row["connection_status"] = status
