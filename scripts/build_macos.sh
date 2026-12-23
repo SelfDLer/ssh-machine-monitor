@@ -3,7 +3,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-VERSION="${VERSION:-0.11.2}"
+VERSION="${VERSION:-0.11.3}"
 APP_NAME="MachineMonitor-v${VERSION}"
 ARCH="$(uname -m)"
 if [[ "${ARCH}" != "arm64" ]]; then

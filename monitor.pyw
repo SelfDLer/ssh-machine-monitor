@@ -49,7 +49,7 @@ class Monitor(
 
     def __init__(self, root):
         self.root = root
-        root.title("Ascend 机器监控 v0.11.2")
+        root.title("Ascend 机器监控 v0.11.3")
         root.minsize(960, 620)
         root.configure(bg="#f3f6fa")
         self.center_window(root, 1280, 840)

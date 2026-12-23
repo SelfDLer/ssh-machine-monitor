@@ -1,17 +1,18 @@
 # 多机 SSH 连接监控
 
-## v0.11.2 全功能 macOS Apple Silicon（arm64）支持、双平台自动构建与可拉伸进程详情
+## v0.11.3 macOS arm64 原生支持、SSH 长连接复用、统一连接凭据与模块化重构
 
-基于 `v0.11.1`（`main`）在完整保留独占锁定、定时恢复、智能停进程、批量公钥管理与多分组监控等全部功能的前提下，新增全功能 macOS Apple Silicon 原生支持、GitHub Actions 双平台自动发布与进程详情交互升级：
+基于 `v0.11.1`（`main`）在完整保留独占锁定、定时恢复、智能停进程、批量公钥管理与多分组监控等全部功能的前提下，升级为全功能双平台版本并完成目录与长连接架构重构：
 
 - **全功能 macOS Apple Silicon（arm64）原生支持**：
   - 凭据存储与加密跨平台化：Windows 继续使用 `%LOCALAPPDATA%\MachineMonitor\` 与 DPAPI；macOS 自动使用 `~/Library/Application Support/MachineMonitor/` 并结合 **macOS 钥匙串（Keychain）+ AES-256-GCM**（复用已有 `cryptography`，零新增依赖）加密保存密码与独占备份（无钥匙串环境自动降级为 `0600` 本地密钥文件）；
   - 原生交互适配：支持 `Terminal.app` 一键打开 SSH 登录、Finder 打开密钥目录、`fcntl.flock` 单实例锁、`caffeinate -i` 定时恢复防空闲睡眠、`Button-2` / `Ctrl+Click` 右键菜单、`Cmd+A` / `Cmd` 多选、触控板平滑滚轮与 `PingFang SC` / `Menlo` 字体。
 - **Windows + macOS arm64 双平台 GitHub Actions 自动测试、打包与 Release 发布**：
   - 新增 [.github/workflows/release-build.yml](.github/workflows/release-build.yml) 与本地打包脚本 [scripts/build_macos.sh](scripts/build_macos.sh) / [scripts/build.cmd](scripts/build.cmd)：自动在 `windows-latest`（x64）与 `macos-15`（Apple Silicon arm64，含隔离 Keychain 测试、`lipo -archs` 架构校验、ad-hoc 签名与 `--smoke-test` 打包体启动自检）双端运行测试并构建带 `.sha256` 校验和的 `MachineMonitor-vX.Y.Z.exe`、`MachineMonitor-vX.Y.Z-macos-arm64.dmg` 与 `.zip`；推送 `v*` tag 时自动核验校验和并挂到对应 GitHub Release；
-  - macOS 首次从浏览器下载打开若遇到 Gatekeeper 提示，可在终端执行一次 `xattr -cr /Applications/MachineMonitor-v0.11.2.app` 后正常双击打开。
+  - macOS 首次从浏览器下载打开若遇到 Gatekeeper 提示，可在终端执行一次 `xattr -cr /Applications/MachineMonitor-v0.11.3.app` 后正常双击打开。
 - **可拉伸进程详情面板与大窗查看**：进程表与详情卡片升级为可上下拖拽调整高度的分栏面板（支持拖动分隔线、抓手条或蓝色标题栏并自动记忆高度，10 秒刷新保留滚动位置），修复长路径多余空行，新增「复制」与「大窗查看 ↗」（或双击进程行）完整浏览超长命令与容器挂载。
 - **SSH 长连接保持复用与高负载握手自动重试**：当前监控分组内的机器首次连接成功后保持 SSH 长连接（开启 30 秒 `keepalive`）并复用通道进行每 10 秒 NPU 采集、前置预检、独占锁定/恢复、批量操作与公钥扫描，不再每 10 秒重复握手；切出分组、编辑、重连、移除或退出自动释放连接，遇断线无感自动重连；新建 SSH 连接遇到偶发 Banner / KEX / PAM 认证超时自动重试最多 3 次（绝不对真实密码错误重试），显著提升高负载抖动节点上的独占锁定与恢复成功率。
+- **统一「连接与凭据」弹窗与独占态操作保护**：将原不可复制的「连接诊断」与右键「查看独占凭据与状态…」合并为支持单/多选与自由框选的统一弹窗，提供一键复制 IP / 密码 / SSH 命令 / 脱敏诊断及智能打开密钥目录；独占锁定期间自动置灰「编辑连接」（后端同步禁止改 IP/端口/用户）以及全锁状态下的「一键独占锁定…」与「管理 / 推送公钥…」，防止破坏备份或主机指纹。
 - **模块化目录结构重构**：源码与测试整理为 `monitor.pyw`（入口）、`core/`（SSH 传输、NPU 采集、独占锁定/脚本、公钥管理、加密存储、跨平台工具）、`ui/`（表格交互、进程面板与各功能弹窗 Mixin）、`scripts/`（Windows / macOS 构建脚本）与 `tests/`（全部 **110 项**离线单元测试统一归档，运行 `python -m unittest discover -v` 自动发现）。
 
 ## v0.11.1 交互体验、高负载认证超时与公钥自动绑定修复

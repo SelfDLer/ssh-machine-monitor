@@ -6,7 +6,7 @@ on:
       version:
         description: "Release version (without leading v)"
         required: false
-        default: "0.11.2"
+        default: "0.11.3"
   push:
     branches:
       - main
@@ -54,7 +54,7 @@ jobs:
           elif [[ -n "${{ github.event.inputs.version }}" ]]; then
             VER="${{ github.event.inputs.version }}"
           else
-            VER="0.11.2"
+            VER="0.11.3"
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
 
@@ -132,7 +132,7 @@ jobs:
           elif [[ -n "${{ github.event.inputs.version }}" ]]; then
             VER="${{ github.event.inputs.version }}"
           else
-            VER="0.11.2"
+            VER="0.11.3"
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
 
