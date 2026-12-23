@@ -27,6 +27,7 @@ from core.platform_utils import (
 from core.ssh_transport import host_key_fingerprint as fingerprint
 from ui import (
     BatchDialogsMixin,
+    ConnectionInfoMixin,
     ExclusiveDialogsMixin,
     GroupDialogsMixin,
     ProcessPanelMixin,
@@ -38,6 +39,7 @@ from ui import (
 class Monitor(
     TableInteractionMixin,
     ProcessPanelMixin,
+    ConnectionInfoMixin,
     GroupDialogsMixin,
     SshKeysDialogsMixin,
     ExclusiveDialogsMixin,
@@ -112,10 +114,11 @@ class Monitor(
         self.group_monitor_hint = ttk.Label(toolbar, text="", foreground="#2463ba")
         self.group_monitor_hint.pack(side="left", padx=(10, 0))
         self.single_buttons = []
-        for title, callback in [("编辑连接", self.edit), ("连接诊断", self.details)]:
-            button = ttk.Button(toolbar, text=title, command=callback, state="disabled")
-            button.pack(side="right", padx=(6, 0))
-            self.single_buttons.append(button)
+        edit_button = ttk.Button(toolbar, text="编辑连接", command=self.edit, state="disabled")
+        edit_button.pack(side="right", padx=(6, 0))
+        self.single_buttons.append(edit_button)
+        self.info_button = ttk.Button(toolbar, text="连接与凭据", command=self.details, state="disabled")
+        self.info_button.pack(side="right", padx=(6, 0))
         self.selected_label = ttk.Label(toolbar, text="右键选中行操作", style="Summary.TLabel")
         self.selected_label.pack(side="right", padx=(0, 8))
 
@@ -128,7 +131,6 @@ class Monitor(
         menu.add_command(label="一键独占锁定…", command=self.exclusive_lock_dialog)
         menu.add_command(label="一键恢复解锁…", command=self.exclusive_restore_dialog, state="disabled")
         menu.add_command(label="设置定时恢复…", command=self.schedule_restore_dialog, state="disabled")
-        menu.add_command(label="查看独占凭据与状态…", command=self.exclusive_info_dialog)
         menu.add_separator()
         menu.add_command(label="发送 wall 通知…", command=lambda: self.batch_dialog("wall"))
         menu.add_command(label="释放 host 页缓存…", command=lambda: self.batch_dialog("cache"))
@@ -1111,18 +1113,25 @@ class Monitor(
             text=f"已选 {len(names)} 台（右键操作）" if names else "右键选中行操作"
         )
         has_locked = any(bool(self.targets[ident].get("exclusive")) for ident in selected)
+        has_unlocked = any(not bool(self.targets[ident].get("exclusive")) for ident in selected)
         for label, enabled in (
             (self.TERMINAL_MENU_LABEL, len(names) == 1),
+            ("管理 / 推送公钥…", has_unlocked),
+            ("一键独占锁定…", has_unlocked),
             ("一键恢复解锁…", has_locked),
             ("设置定时恢复…", has_locked),
         ):
             target_state = "normal" if enabled else "disabled"
             if str(self.operation_popup.entrycget(label, "state")) != target_state:
                 self.operation_popup.entryconfigure(label, state=target_state)
+        can_edit = len(names) == 1 and not bool(self.targets[selected[0]].get("exclusive"))
         for button in self.single_buttons:
-            target_state = "normal" if len(names) == 1 else "disabled"
+            target_state = "normal" if can_edit else "disabled"
             if str(button.cget("state")) != target_state:
                 button.configure(state=target_state)
+        info_state = "normal" if len(names) >= 1 else "disabled"
+        if str(self.info_button.cget("state")) != info_state:
+            self.info_button.configure(state=info_state)
         self.refresh_overview()
         if not selected:
             self.active_machine = None
@@ -1242,18 +1251,26 @@ class Monitor(
         if len(self.table.selection()) != 1:
             messagebox.showinfo("选择一台机器", "请在概览中选择一台机器进行编辑。")
             return
-        self.editing = self.table.selection()[0]
-        row = self.targets[self.editing]
+        ident = self.table.selection()[0]
+        row = self.targets[ident]
+        if row.get("exclusive"):
+            messagebox.showinfo(
+                "独占期间禁止编辑连接",
+                "该机器当前处于独占锁定状态，为防止破坏本地备份或清空主机指纹，独占期间已禁用「编辑连接」。\n\n"
+                "· 如需查看或复制临时密码与 SSH 登录命令，请点击「连接与凭据」；\n"
+                "· 如需调整分组，请右键选择「设置所属分组…」；\n"
+                "· 如需修改连接参数，请先执行「一键恢复解锁」。",
+            )
+            return
+        self.editing = ident
         for field, value in zip(self.fields, (*row["target"], row["password"])):
             field.delete(0, tk.END)
             field.insert(0, value)
-        self._entry_is_locked = bool(row.get("exclusive"))
+        self._entry_is_locked = False
         self._entry_suppress_auto_check = True
         try:
             self._refresh_entry_ssh_key_options(row.get("ssh_key_path", ""))
-            self.auto_push_key_var.set(
-                bool(row.get("auto_push_ssh_key", False)) and not self._entry_is_locked
-            )
+            self.auto_push_key_var.set(bool(row.get("auto_push_ssh_key", False)))
         finally:
             self._entry_suppress_auto_check = False
         self._on_entry_ssh_key_changed()
@@ -1263,50 +1280,12 @@ class Monitor(
         )
         self.groups_entry.delete(0, tk.END)
         self.groups_entry.insert(0, ", ".join(row.get("groups", ())))
-        self.edit_lock_hint.configure(
-            text="当前机器处于独占锁定状态：不可修改 IP 或用户名（以免本地原始备份失效）。" if row.get("exclusive") else ""
-        )
+        self.edit_lock_hint.configure(text="")
         self._refresh_entry_group_chips()
         self.center_window(self.entry_window, 560, 500, parent=self.root, fit_content=True)
         self.entry_window.deiconify()
         self.entry_window.lift()
         self.fields[0].focus_set()
-
-    def details(self):
-        if not self.table.selection():
-            return
-        row = self.targets[self.table.selection()[0]]
-        lines = [row.get("connection_status", "等待连接")]
-        auth_method = row.get("last_auth_method")
-        if auth_method == "publickey":
-            lines.append("\n最近登录认证：SSH 私钥免密登录")
-        elif auth_method == "password":
-            lines.append("\n最近登录认证：密码登录")
-        if row.get("connection_status") == "连接成功":
-            reuse_count = int(row.get("session_reuse_count") or 0)
-            if row.get("session_reused") and reuse_count > 0:
-                lines.append(f"连接模式：SSH 长连接保持中（已复用 {reuse_count} 次，无需重复握手）")
-            else:
-                lines.append("连接模式：SSH 长连接已建立（后续 10 秒采集自动复用）")
-        cfg_key = row.get("ssh_key_path", "")
-        active_key = self.row_ssh_key_path(row, require_exists=False)
-        if row.get("exclusive") and active_key:
-            lines.append(f"当前生效密钥（独占模式）：{active_key}")
-            if cfg_key and cfg_key != active_key:
-                lines.append(f"常规配置私钥（恢复后生效）：{cfg_key}")
-        elif cfg_key:
-            exists_note = "" if os.path.isfile(cfg_key) else "（文件不存在，当前回退密码登录）"
-            lines.append(f"配置私钥：{cfg_key}{exists_note}")
-            if row.get("auto_push_ssh_key"):
-                lines.append("公钥状态：待首次密码登录后自动将对应公钥追加到远端")
-            elif row.get("key_status_note"):
-                lines.append(f"公钥状态：{row['key_status_note']}")
-            elif row.get("ssh_key_rejected"):
-                lines.append("公钥状态：远端未接受该私钥，已回退密码登录（可右键「管理 / 推送公钥…」推送）")
-        else:
-            lines.append("认证配置：仅密码登录（未绑定本地私钥）")
-        lines.append(f"登录命令：{self._format_ssh_command(row['target'], self.row_ssh_key_path(row, require_exists=True))}")
-        messagebox.showinfo("连接诊断", "\n".join(lines))
 
     def add(self):
         ip, port, user, password = [e.get() for e in self.fields]
@@ -1336,11 +1315,11 @@ class Monitor(
         preserved_exclusive = None
         if ident in self.targets:
             old_row = self.targets[ident]
-            if old_row.get("exclusive") and (old_row["target"][0] != target[0] or old_row["target"][2] != target[2]):
+            if old_row.get("exclusive") and old_row["target"] != target:
                 messagebox.showerror(
-                    "禁止修改已独占机器地址或用户",
-                    "该机器当前处于独占锁定状态，修改 IP 或用户名会导致本地原始密码与密钥备份失效。\n\n"
-                    "请先执行「一键恢复解锁」后再修改地址或用户，或仅修改密码、端口与分组。",
+                    "禁止修改已独占机器连接地址",
+                    "该机器当前处于独占锁定状态，修改 IP、端口或用户名会导致本地原始密码/密钥备份或主机指纹失效。\n\n"
+                    "请先执行「一键恢复解锁」后再修改连接信息。",
                     parent=self.entry_window,
                 )
                 return

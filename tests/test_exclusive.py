@@ -600,9 +600,25 @@ class ExclusiveIntegrationTests(unittest.TestCase):
             app.tick()
             self.assertEqual(app.targets["1"]["failures"], 0)
 
-            # Editing same target preserves exclusive backup.
+            # Locked machine disables edit button & menu lock/key actions; direct edit() is blocked cleanly.
             app.table.selection_set("1")
-            app.edit()
+            app.render()
+            self.assertEqual(str(app.single_buttons[0].cget("state")), "disabled")
+            self.assertEqual(str(app.info_button.cget("state")), "normal")
+            self.assertEqual(str(app.operation_popup.entrycget("一键独占锁定…", "state")), "disabled")
+            self.assertEqual(str(app.operation_popup.entrycget("管理 / 推送公钥…", "state")), "disabled")
+            with patch.object(module["messagebox"], "showinfo") as showinfo:
+                app.edit()
+            showinfo.assert_called_once()
+            self.assertIsNone(app.editing)
+            self.assertEqual(app.targets["1"]["exclusive"], backup)
+            self.assertEqual(app.table.set("1", "独占状态"), "已独占")
+
+            # Programmatic add() on same locked target still preserves exclusive backup.
+            app.editing = "1"
+            for field, value in zip(app.fields, ("127.0.0.1", "22", "root", "temp")):
+                field.delete(0, "end")
+                field.insert(0, value)
             app.add()
             self.assertEqual(app.targets["2"]["exclusive"], backup)
             self.assertEqual(app.table.set("2", "独占状态"), "已独占")
@@ -792,16 +808,65 @@ class ExclusiveIntegrationTests(unittest.TestCase):
                 )
                 self.assertEqual(popen.call_args.args[0], expected_open_cmd)
 
-                # Editing a locked machine to change IP or username must be blocked to preserve local backup.
-                app.edit()
-                app.fields[0].delete(0, "end")
-                app.fields[0].insert(0, "10.10.1.99")
+                # Locked machine blocks UI edit() and backend add() blocks changing IP, port, or username.
+                self.assertEqual(str(app.single_buttons[0].cget("state")), "disabled")
+                self.assertEqual(str(app.info_button.cget("state")), "normal")
+                with patch.object(module["messagebox"], "showinfo") as showinfo:
+                    app.edit()
+                showinfo.assert_called_once()
+
+                app.editing = "1"
+                for field, value in zip(app.fields, ("10.10.1.99", "2222", "root", "temp")):
+                    field.delete(0, "end")
+                    field.insert(0, value)
                 with patch.object(module["messagebox"], "showerror") as showerror:
                     app.add()
                 showerror.assert_called_once()
+
+                # Changing port on a locked machine must also be blocked to protect host key fingerprint.
+                for field, value in zip(app.fields, ("10.10.1.2", "2223", "root", "temp")):
+                    field.delete(0, "end")
+                    field.insert(0, value)
+                with patch.object(module["messagebox"], "showerror") as showerror_port:
+                    app.add()
+                showerror_port.assert_called_once()
+                app.editing = None
                 self.assertIn("1", app.targets)
                 self.assertEqual(app.targets["1"]["target"], ("10.10.1.2", 2222, "root"))
                 self.assertEqual(app.targets["1"]["exclusive"], backup)
+
+                # Unified connection & credentials dialog: masked vs revealed, single & multi-machine copy texts.
+                app.targets["1"]["connection_status"] = "连接成功"
+                app.targets["1"]["last_auth_method"] = "publickey"
+                app.targets["1"]["session_reused"] = True
+                app.targets["1"]["session_reuse_count"] = 5
+                masked = app._build_connection_info_text([app.targets["1"]], reveal_password=False)
+                self.assertIn("10.10.1.2:2222", masked)
+                self.assertIn("SSH 长连接保持中（已复用 5 次）", masked)
+                self.assertIn("••••••••", masked)
+                self.assertNotIn("临时密码：temp", masked)
+                self.assertIn(str(custom_key), masked)
+                self.assertIn("/var/backups/test/root", masked)
+                revealed = app._build_connection_info_text([app.targets["1"]], reveal_password=True)
+                self.assertIn("临时密码：temp", revealed)
+                self.assertEqual(app._connection_key_dir([app.targets["1"]]), Path(directory))
+
+                # Multi-select (mixed locked + unlocked): info enabled, edit disabled, lock/key enabled for unlocked.
+                app.table.selection_set(("1", "2"))
+                app.render()
+                self.assertEqual(str(app.single_buttons[0].cget("state")), "disabled")
+                self.assertEqual(str(app.info_button.cget("state")), "normal")
+                self.assertEqual(str(app.operation_popup.entrycget("一键独占锁定…", "state")), "normal")
+                self.assertEqual(str(app.operation_popup.entrycget("管理 / 推送公钥…", "state")), "normal")
+                self.assertEqual(str(app.operation_popup.entrycget("一键恢复解锁…", "state")), "normal")
+                self.assertEqual(app._build_ips_text([app.targets["1"], app.targets["2"]]), "10.10.1.2\n10.10.1.3")
+                cmds_text = app._build_ssh_commands_text([app.targets["1"], app.targets["2"]])
+                self.assertIn("root@10.10.1.2", cmds_text)
+                self.assertIn("root@10.10.1.3", cmds_text)
+                app.details()
+                for child in list(root.winfo_children()):
+                    if isinstance(child, module["tk"].Toplevel) and child is not app.entry_window:
+                        child.destroy()
 
                 # Column header sorting: utilization sorts highest first with unknown/missing rows at bottom.
                 low = {"devices": [{"id": "0", "name": "Ascend", "occupation": "未发现占用进程", "health": "OK",
