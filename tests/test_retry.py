@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
-import storage
+from core import storage
 
 
 class RetryTests(unittest.TestCase):

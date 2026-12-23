@@ -3,10 +3,9 @@ import runpy
 import unittest
 from unittest.mock import patch, Mock
 
-import npu
-import storage
-from overview import summarize
-from test_npu import SAMPLE
+from core import npu, storage
+from core.overview import summarize
+from tests.test_npu import SAMPLE
 
 
 class OverviewTests(unittest.TestCase):
@@ -69,14 +68,14 @@ class OverviewTests(unittest.TestCase):
             app.render()
             self.assertEqual(len(app.table.selection()), 3)
             self.assertEqual(str(app.single_buttons[0].cget("state")), "disabled")
-            self.assertEqual(str(app.operation_popup.entrycget("打开 PowerShell 登录", "state")), "disabled")
+            self.assertEqual(str(app.operation_popup.entrycget(app.TERMINAL_MENU_LABEL, "state")), "disabled")
             self.assertEqual(str(app.operation_popup.entrycget("重新连接", "state")), "normal")
             app.new_machine()
             self.assertIsNone(app.editing)
             self.assertEqual([field.get() for field in app.fields], ["", "22", "root", ""])
             app.table.selection_set("1")
             app.render()
-            self.assertEqual(str(app.operation_popup.entrycget("打开 PowerShell 登录", "state")), "normal")
+            self.assertEqual(str(app.operation_popup.entrycget(app.TERMINAL_MENU_LABEL, "state")), "normal")
             app.edit()
             self.assertEqual(app.fields[0].get(), "127.0.0.1")
         finally:

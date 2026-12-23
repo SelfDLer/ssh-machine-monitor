@@ -12,10 +12,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import paramiko
 
-import exclusive
-import npu
-import ssh_keys
-import storage
+from core import exclusive, npu, ssh_keys, storage
 
 
 class SshKeysUnitTests(unittest.TestCase):
@@ -462,7 +459,7 @@ class MonitorSshKeyIntegrationTests(unittest.TestCase):
     def tearDown(self):
         gc.collect()
     def test_monitor_entry_add_edit_and_powershell_with_ssh_key_path(self):
-        module = runpy.run_path(str(Path(__file__).with_name("monitor.pyw")))
+        module = runpy.run_path(str(Path(__file__).resolve().parent.parent / "monitor.pyw"))
         root = tk.Tk()
         root.withdraw()
         try:
@@ -511,7 +508,7 @@ class MonitorSshKeyIntegrationTests(unittest.TestCase):
             gc.collect()
 
     def test_monitor_probe_auth_timeout_and_auto_push_first_connect_lifecycle(self):
-        module = runpy.run_path(str(Path(__file__).with_name("monitor.pyw")))
+        module = runpy.run_path(str(Path(__file__).resolve().parent.parent / "monitor.pyw"))
         root = tk.Tk()
         root.withdraw()
         try:

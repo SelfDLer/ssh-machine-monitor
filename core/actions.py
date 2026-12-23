@@ -1,12 +1,7 @@
-import base64
-import hashlib
 import json
 import shlex
-import socket
 
-import paramiko
-import exclusive
-import npu
+from core import npu, ssh_transport
 
 DEFAULT_NOTICE = "各位同学好，这几台机器即将用于任务，请暂时不要占用 NPU 卡，并及时释放已有占用。感谢配合！"
 
@@ -512,35 +507,19 @@ def format_kill_result(raw_output):
     return "；".join(parts), list(data.get("details") or [])
 
 
-def run(row, remote_command, kind=None, on_output=None):
-    ip, port, user = row["target"]
-    with socket.create_connection((ip, port), timeout=8) as sock:
-        with paramiko.Transport(sock) as transport:
-            try:
-                exclusive.start_ssh_client(transport)
-                key = transport.get_remote_server_key()
-            except paramiko.SSHException as exc:
-                low = str(exc).lower()
-                if "no existing session" in low:
-                    raise TimeoutError("SSH 握手未完成或服务端提前断开连接（服务器高负载或 sshd 并发受限）") from exc
-                if "banner" in low or "timeout" in low:
-                    raise TimeoutError(f"SSH 握手或协议响应超时（服务器高负载或连接拥堵）：{exc}") from exc
-                raise
-            actual = "SHA256:" + base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip("=")
-            if not row.get("key") or actual != row["key"]:
-                raise RuntimeError("主机指纹未确认或已改变")
-            try:
-                exclusive.authenticate_transport(transport, user, row["password"], row=row)
-            except paramiko.AuthenticationException as exc:
-                if exclusive._is_auth_timeout_error(exc):
-                    raise TimeoutError("SSH 认证响应超时（服务器高负载或 PAM 响应缓慢，非密码错误）") from exc
-                raise
-            except paramiko.SSHException as exc:
-                if "no existing session" in str(exc).lower():
-                    raise TimeoutError("SSH 会话在认证阶段被服务端提前断开（服务器高负载或 sshd 并发受限）") from exc
-                raise
-            if not transport.is_authenticated():
-                raise RuntimeError("认证失败")
-            label = {"cache": "host 页缓存清理", "wall": "wall 通知", "kill": "结束进程"}.get(kind, "远程命令")
-            return npu.execute(transport, remote_command, timeout=180 if kind == "cache" else 45,
+def run(row, remote_command, kind=None, on_output=None, transport=None):
+    label = {"cache": "host 页缓存清理", "wall": "wall 通知", "kill": "结束进程"}.get(kind, "远程命令")
+    timeout = 180 if kind == "cache" else 45
+    if ssh_transport.is_transport_usable(transport):
+        try:
+            return npu.execute(transport, remote_command, timeout=timeout,
                                label=label, on_output=on_output, elevation=row)
+        except Exception as exc:
+            if not ssh_transport.is_dead_transport_error(exc, transport):
+                raise
+    sock, fresh_transport = ssh_transport.open_transport(row, prefer_row_key=True)
+    try:
+        return npu.execute(fresh_transport, remote_command, timeout=timeout,
+                           label=label, on_output=on_output, elevation=row)
+    finally:
+        ssh_transport.close_session_pair(sock, fresh_transport)
