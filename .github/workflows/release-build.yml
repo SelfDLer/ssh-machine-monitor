@@ -6,7 +6,16 @@ on:
       version:
         description: "Release version (without leading v)"
         required: false
-        default: "0.11.3"
+        default: "0.11.4"
+      macos_runner:
+        description: "macOS arm64 runner image"
+        required: false
+        default: "macos-26"
+        type: choice
+        options:
+          - macos-26
+          - macos-latest
+          - macos-15
   push:
     branches:
       - main
@@ -54,7 +63,7 @@ jobs:
           elif [[ -n "${{ github.event.inputs.version }}" ]]; then
             VER="${{ github.event.inputs.version }}"
           else
-            VER="0.11.3"
+            VER="0.11.4"
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
 
@@ -88,16 +97,16 @@ jobs:
           if-no-files-found: error
 
   build-macos-arm64:
-    runs-on: macos-15
+    runs-on: ${{ inputs.macos_runner || 'macos-26' }}
     timeout-minutes: 18
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.12 (arm64)
+      - name: Set up Python 3.13 (arm64)
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.13"
           architecture: "arm64"
 
       - name: Verify arm64 and Tkinter runtime
@@ -132,7 +141,7 @@ jobs:
           elif [[ -n "${{ github.event.inputs.version }}" ]]; then
             VER="${{ github.event.inputs.version }}"
           else
-            VER="0.11.3"
+            VER="0.11.4"
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
 
