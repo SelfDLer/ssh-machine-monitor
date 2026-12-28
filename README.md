@@ -1,7 +1,8 @@
 # 多机 SSH 连接监控
 
-## v0.11.4 GitHub Actions macOS arm64 构建环境升级（`macos-26`）
+## v0.11.4 右键菜单分层打磨、顶部工具栏精简与 macOS CI 升级（`macos-26`）
 
+- **顶部工具栏精简 & 右键菜单分层重构**：将原右上角的「编辑连接」与「连接与凭据」统一收口至右键菜单，使所有针对选中机器的操作全部就地触达；右键一级菜单仅保留高频操作（登录、`连接与凭据…`、重连、独占锁定/恢复/定时、`结束 NPU 占用进程…`、移除），将低频运维与配置按语义收纳为 **`主机维护 ▸`**（释放页缓存、发送 wall 通知）与 **`机器配置 ▸`**（编辑连接、设置分组、管理/推送公钥）两个二级子菜单，刷新防闪烁机制同步覆盖子菜单。
 - 将 [.github/workflows/release-build.yml](.github/workflows/release-build.yml) 的 `build-macos-arm64` 构建节点从容易排队超时的 `macos-15` 切换为 GitHub 主力 Apple Silicon 镜像 **`macos-26`**（Python 3.13 arm64），并在 `workflow_dispatch` 手动触发中支持按需选择 `macos-26` / `macos-latest` / `macos-15`。
 
 ## v0.11.3 macOS arm64 原生支持、SSH 长连接复用、统一连接凭据与模块化重构

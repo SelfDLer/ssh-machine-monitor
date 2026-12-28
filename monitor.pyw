@@ -113,32 +113,36 @@ class Monitor(
         ttk.Button(toolbar, text="管理分组…", command=self.manage_groups_dialog).pack(side="left")
         self.group_monitor_hint = ttk.Label(toolbar, text="", foreground="#2463ba")
         self.group_monitor_hint.pack(side="left", padx=(10, 0))
-        self.single_buttons = []
-        edit_button = ttk.Button(toolbar, text="编辑连接", command=self.edit, state="disabled")
-        edit_button.pack(side="right", padx=(6, 0))
-        self.single_buttons.append(edit_button)
-        self.info_button = ttk.Button(toolbar, text="连接与凭据", command=self.details, state="disabled")
-        self.info_button.pack(side="right", padx=(6, 0))
         self.selected_label = ttk.Label(toolbar, text="右键选中行操作", style="Summary.TLabel")
-        self.selected_label.pack(side="right", padx=(0, 8))
+        self.selected_label.pack(side="right")
 
         menu = tk.Menu(root, tearoff=False)
         menu.add_command(label=self.TERMINAL_MENU_LABEL, command=self.open_powershell_ssh, state="disabled")
+        menu.add_command(label="连接与凭据…", command=self.details, state="disabled")
         menu.add_command(label="重新连接", command=self.reconnect_selected)
-        menu.add_command(label="设置所属分组…", command=self.set_groups_dialog)
-        menu.add_command(label="管理 / 推送公钥…", command=self.manage_ssh_keys_dialog)
         menu.add_separator()
         menu.add_command(label="一键独占锁定…", command=self.exclusive_lock_dialog)
         menu.add_command(label="一键恢复解锁…", command=self.exclusive_restore_dialog, state="disabled")
         menu.add_command(label="设置定时恢复…", command=self.schedule_restore_dialog, state="disabled")
         menu.add_separator()
-        menu.add_command(label="发送 wall 通知…", command=lambda: self.batch_dialog("wall"))
-        menu.add_command(label="释放 host 页缓存…", command=lambda: self.batch_dialog("cache"))
-        menu.add_separator()
         menu.add_command(label="结束 NPU 占用进程…", command=lambda: self.batch_dialog("kill"))
+
+        maintenance_menu = tk.Menu(menu, tearoff=False)
+        maintenance_menu.add_command(label="释放 host 页缓存…", command=lambda: self.batch_dialog("cache"))
+        maintenance_menu.add_command(label="发送 wall 通知…", command=lambda: self.batch_dialog("wall"))
+        menu.add_cascade(label="主机维护", menu=maintenance_menu)
+
+        config_menu = tk.Menu(menu, tearoff=False)
+        config_menu.add_command(label="编辑连接…", command=self.edit, state="disabled")
+        config_menu.add_command(label="设置所属分组…", command=self.set_groups_dialog)
+        config_menu.add_command(label="管理 / 推送公钥…", command=self.manage_ssh_keys_dialog)
+        menu.add_cascade(label="机器配置", menu=config_menu)
+
         menu.add_separator()
         menu.add_command(label="移除机器…", command=self.confirm_remove)
         self.operation_popup = menu
+        self.maintenance_popup = maintenance_menu
+        self.config_popup = config_menu
         self.action_busy = False
 
         select_hint = "左键拖动 / Cmd / Shift 多选，Cmd+A 全选" if IS_MACOS else "左键拖动 / Ctrl / Shift 多选，Ctrl+A 全选"
@@ -1114,24 +1118,30 @@ class Monitor(
         )
         has_locked = any(bool(self.targets[ident].get("exclusive")) for ident in selected)
         has_unlocked = any(not bool(self.targets[ident].get("exclusive")) for ident in selected)
-        for label, enabled in (
-            (self.TERMINAL_MENU_LABEL, len(names) == 1),
-            ("管理 / 推送公钥…", has_unlocked),
-            ("一键独占锁定…", has_unlocked),
-            ("一键恢复解锁…", has_locked),
-            ("设置定时恢复…", has_locked),
-        ):
-            target_state = "normal" if enabled else "disabled"
-            if str(self.operation_popup.entrycget(label, "state")) != target_state:
-                self.operation_popup.entryconfigure(label, state=target_state)
         can_edit = len(names) == 1 and not bool(self.targets[selected[0]].get("exclusive"))
-        for button in self.single_buttons:
-            target_state = "normal" if can_edit else "disabled"
-            if str(button.cget("state")) != target_state:
-                button.configure(state=target_state)
-        info_state = "normal" if len(names) >= 1 else "disabled"
-        if str(self.info_button.cget("state")) != info_state:
-            self.info_button.configure(state=info_state)
+        for menu_widget, entries in (
+            (
+                self.operation_popup,
+                (
+                    (self.TERMINAL_MENU_LABEL, len(names) == 1),
+                    ("连接与凭据…", len(names) >= 1),
+                    ("一键独占锁定…", has_unlocked),
+                    ("一键恢复解锁…", has_locked),
+                    ("设置定时恢复…", has_locked),
+                ),
+            ),
+            (
+                self.config_popup,
+                (
+                    ("编辑连接…", can_edit),
+                    ("管理 / 推送公钥…", has_unlocked),
+                ),
+            ),
+        ):
+            for label, enabled in entries:
+                target_state = "normal" if enabled else "disabled"
+                if str(menu_widget.entrycget(label, "state")) != target_state:
+                    menu_widget.entryconfigure(label, state=target_state)
         self.refresh_overview()
         if not selected:
             self.active_machine = None
@@ -1257,8 +1267,8 @@ class Monitor(
             messagebox.showinfo(
                 "独占期间禁止编辑连接",
                 "该机器当前处于独占锁定状态，为防止破坏本地备份或清空主机指纹，独占期间已禁用「编辑连接」。\n\n"
-                "· 如需查看或复制临时密码与 SSH 登录命令，请点击「连接与凭据」；\n"
-                "· 如需调整分组，请右键选择「设置所属分组…」；\n"
+                "· 如需查看或复制临时密码与 SSH 登录命令，请右键选择「连接与凭据…」；\n"
+                "· 如需调整分组，请右键选择「机器配置 → 设置所属分组…」；\n"
                 "· 如需修改连接参数，请先执行「一键恢复解锁」。",
             )
             return

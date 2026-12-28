@@ -600,13 +600,13 @@ class ExclusiveIntegrationTests(unittest.TestCase):
             app.tick()
             self.assertEqual(app.targets["1"]["failures"], 0)
 
-            # Locked machine disables edit button & menu lock/key actions; direct edit() is blocked cleanly.
+            # Locked machine disables edit & key actions in config submenu and lock in main popup.
             app.table.selection_set("1")
             app.render()
-            self.assertEqual(str(app.single_buttons[0].cget("state")), "disabled")
-            self.assertEqual(str(app.info_button.cget("state")), "normal")
+            self.assertEqual(str(app.config_popup.entrycget("编辑连接…", "state")), "disabled")
+            self.assertEqual(str(app.operation_popup.entrycget("连接与凭据…", "state")), "normal")
             self.assertEqual(str(app.operation_popup.entrycget("一键独占锁定…", "state")), "disabled")
-            self.assertEqual(str(app.operation_popup.entrycget("管理 / 推送公钥…", "state")), "disabled")
+            self.assertEqual(str(app.config_popup.entrycget("管理 / 推送公钥…", "state")), "disabled")
             with patch.object(module["messagebox"], "showinfo") as showinfo:
                 app.edit()
             showinfo.assert_called_once()
@@ -809,8 +809,10 @@ class ExclusiveIntegrationTests(unittest.TestCase):
                 self.assertEqual(popen.call_args.args[0], expected_open_cmd)
 
                 # Locked machine blocks UI edit() and backend add() blocks changing IP, port, or username.
-                self.assertEqual(str(app.single_buttons[0].cget("state")), "disabled")
-                self.assertEqual(str(app.info_button.cget("state")), "normal")
+                self.assertEqual(str(app.config_popup.entrycget("编辑连接…", "state")), "disabled")
+                self.assertEqual(str(app.operation_popup.entrycget("连接与凭据…", "state")), "normal")
+                self.assertEqual(str(app.maintenance_popup.entrycget("释放 host 页缓存…", "state")), "normal")
+                self.assertEqual(str(app.maintenance_popup.entrycget("发送 wall 通知…", "state")), "normal")
                 with patch.object(module["messagebox"], "showinfo") as showinfo:
                     app.edit()
                 showinfo.assert_called_once()
@@ -854,10 +856,10 @@ class ExclusiveIntegrationTests(unittest.TestCase):
                 # Multi-select (mixed locked + unlocked): info enabled, edit disabled, lock/key enabled for unlocked.
                 app.table.selection_set(("1", "2"))
                 app.render()
-                self.assertEqual(str(app.single_buttons[0].cget("state")), "disabled")
-                self.assertEqual(str(app.info_button.cget("state")), "normal")
+                self.assertEqual(str(app.config_popup.entrycget("编辑连接…", "state")), "disabled")
+                self.assertEqual(str(app.operation_popup.entrycget("连接与凭据…", "state")), "normal")
                 self.assertEqual(str(app.operation_popup.entrycget("一键独占锁定…", "state")), "normal")
-                self.assertEqual(str(app.operation_popup.entrycget("管理 / 推送公钥…", "state")), "normal")
+                self.assertEqual(str(app.config_popup.entrycget("管理 / 推送公钥…", "state")), "normal")
                 self.assertEqual(str(app.operation_popup.entrycget("一键恢复解锁…", "state")), "normal")
                 self.assertEqual(app._build_ips_text([app.targets["1"], app.targets["2"]]), "10.10.1.2\n10.10.1.3")
                 cmds_text = app._build_ssh_commands_text([app.targets["1"], app.targets["2"]])
@@ -887,22 +889,25 @@ class ExclusiveIntegrationTests(unittest.TestCase):
                 app.sort_by_column("地址")
                 self.assertEqual(app.table.get_children(), ("1", "2", "3"))
 
-                # Selecting all machines and refreshing must not redundantly call operation_popup.entryconfigure.
+                # Selecting all machines and refreshing must not redundantly call popup/submenu entryconfigure.
                 app.select_all()
                 app.table.focus("1")
                 app.render()
                 with patch.object(app.operation_popup, "entryconfigure") as menu_cfg, \
+                        patch.object(app.config_popup, "entryconfigure") as cfg_menu_cfg, \
                         patch.object(app, "render", wraps=app.render) as render_spy:
                     # Non-active selected machine updates -> overview updates, render & menu entryconfigure skipped.
                     app.events.put(("2", "连接成功", None, False, high, "采集成功"))
                     app.tick()
                     render_spy.assert_not_called()
                     menu_cfg.assert_not_called()
+                    cfg_menu_cfg.assert_not_called()
                     # Active selected machine updates -> render runs, but unchanged menu states skip entryconfigure.
                     app.events.put(("1", "连接成功", None, False, low, "采集成功"))
                     app.tick()
                     render_spy.assert_called_once()
                     menu_cfg.assert_not_called()
+                    cfg_menu_cfg.assert_not_called()
 
                 # Process detail card stays collapsed by default and opens only when a process is clicked.
                 app.table.selection_set("2")
