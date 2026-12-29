@@ -12,7 +12,7 @@ from datetime import datetime
 from tkinter import messagebox, ttk
 
 import paramiko
-from core import exclusive, npu, platform_utils, ssh_keys, ssh_transport, storage
+from core import audit_log, exclusive, npu, platform_utils, ssh_keys, ssh_transport, storage
 from core.overview import summarize
 from core.platform_utils import (
     IS_MACOS,
@@ -30,6 +30,7 @@ from ui import (
     ConnectionInfoMixin,
     ExclusiveDialogsMixin,
     GroupDialogsMixin,
+    LogViewerMixin,
     ProcessPanelMixin,
     SshKeysDialogsMixin,
     TableInteractionMixin,
@@ -40,6 +41,7 @@ class Monitor(
     TableInteractionMixin,
     ProcessPanelMixin,
     ConnectionInfoMixin,
+    LogViewerMixin,
     GroupDialogsMixin,
     SshKeysDialogsMixin,
     ExclusiveDialogsMixin,
@@ -60,6 +62,7 @@ class Monitor(
         has_missed_schedules = self._load_saved_state()
         self.refresh_group_selector()
         self._sync_sleep_prevention()
+        audit_log.write("系统", f"启动 Ascend 机器监控 v0.11.4（已载入 {len(self.targets)} 台机器，当前分组：{self.active_group}）")
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         if has_missed_schedules:
             root.after(450, self._notify_missed_schedules)
@@ -97,6 +100,7 @@ class Monitor(
         header.pack(fill="x")
         ttk.Label(header, text="Ascend 机器监控", style="Title.TLabel").pack(side="left")
         ttk.Button(header, text="＋ 添加机器", style="Primary.TButton", command=self.new_machine).pack(side="right")
+        ttk.Button(header, text="运行日志", command=self.open_log_dialog).pack(side="right", padx=(0, 8))
         summary_row = ttk.Frame(frame)
         summary_row.pack(fill="x", pady=(4, 6))
         self.summary = ttk.Label(summary_row, text="添加机器开始监控", style="Summary.TLabel")
@@ -459,6 +463,7 @@ class Monitor(
             set_prevent_idle_sleep(False)
             self._sleep_prevented = False
         self._close_all_sessions()
+        audit_log.write("系统", "正常关闭程序并释放全部 SSH 长连接")
         self.root.destroy()
 
     def center_window(self, window, width, height, parent=None, fit_content=False):
@@ -864,6 +869,7 @@ class Monitor(
             return
         self.action_busy = True
         self._auto_restore_running = True
+        audit_log.write("定时恢复", f"到达预定时间，开始自动恢复 {len(jobs)} 台机器")
         self.refresh_overview()
         self.render()
 
@@ -896,6 +902,21 @@ class Monitor(
 
         threading.Thread(target=auto_worker, args=(jobs,), daemon=True).start()
 
+    def _cleanup_unused_temp_key(self, temp_key_path):
+        if not temp_key_path:
+            return False
+        still_used = any(
+            (other.get("exclusive") or {}).get("temp_key_path") == temp_key_path
+            for other in self.targets.values()
+        )
+        if not still_used and os.path.isfile(temp_key_path):
+            try:
+                os.unlink(temp_key_path)
+                return True
+            except OSError:
+                return False
+        return False
+
     def _drain_auto_restore_events(self):
         changed = False
         while not self._auto_restore_queue.empty():
@@ -920,17 +941,10 @@ class Monitor(
                     row.pop("auto_restore_retry_at", None)
                     row["due"] = 0 if self.is_in_active_group(row) else float("inf")
                     row["resource_status"] = f"已于 {datetime.now().strftime('%H:%M:%S')} 定时自动恢复解锁（原始公钥与密码已还原）"
+                    audit_log.write("定时恢复", "自动恢复解锁成功（原始公钥与密码已还原）", target=row["target"])
                     self.persist()
-                    if delete_temp_keys and temp_key_path:
-                        still_used = any(
-                            (other.get("exclusive") or {}).get("temp_key_path") == temp_key_path
-                            for other in self.targets.values()
-                        )
-                        if not still_used and os.path.isfile(temp_key_path):
-                            try:
-                                os.unlink(temp_key_path)
-                            except OSError:
-                                pass
+                    if delete_temp_keys and self._cleanup_unused_temp_key(temp_key_path):
+                        audit_log.write("定时恢复", f"已清理不再共用的本地临时私钥：{temp_key_path}", target=row["target"])
                     changed = True
                 done_event.set()
             elif kind == "failed":
@@ -944,11 +958,13 @@ class Monitor(
                         row["resource_status"] = (
                             f"定时自动恢复第 {attempts} 次失败，30 秒后自动重试（原始备份完好，也可随时手动恢复）：{err_text}"
                         )
+                        audit_log.write("定时恢复", f"第 {attempts}/3 次自动恢复失败，30 秒后重试：{err_text}", level="WARN", target=row["target"])
                     else:
                         row["auto_restore_failed"] = err_text
                         row["resource_status"] = (
                             f"定时自动恢复连续失败 3 次（原始备份完好，请右键「一键恢复解锁」手动恢复）：{err_text}"
                         )
+                        audit_log.write("定时恢复", f"连续 3 次自动恢复失败（备份完好，请手动恢复）：{err_text}", level="ERROR", target=row["target"])
                     changed = True
             elif kind == "done":
                 _, job_idents, succeeded, failed = item
@@ -964,8 +980,10 @@ class Monitor(
                 now_hm = datetime.now().strftime("%H:%M")
                 if succeeded and not failed:
                     self._last_schedule_notice = f"{now_hm} 定时恢复完成（{succeeded} 台已还原）"
+                    audit_log.write("定时恢复", f"本批自动恢复全部完成（成功 {succeeded} 台）")
                 elif failed:
                     self._last_schedule_notice = f"{now_hm} 定时恢复：成功 {succeeded} 台，失败 {failed} 台（可手动恢复）"
+                    audit_log.write("定时恢复", f"本批自动恢复结束：成功 {succeeded} 台，失败 {failed} 台", level="WARN")
                 self._sync_sleep_prevention()
                 changed = True
         if changed:
@@ -1610,6 +1628,8 @@ class Monitor(
                 self._close_session(ident)
             if previous != (row["failures"], row["paused"]):
                 self.persist()
+            prev_conn_status = row.get("connection_status")
+            prev_res_alert = row.get("_last_res_alert", "")
             row["connection_status"] = status
             row["display_status"] = display_status
             if status == "连接成功" and resources is not None:
@@ -1627,6 +1647,23 @@ class Monitor(
                 row["npu_timeouts"] = 0
                 row["resources"] = resources
                 row["resource_status"] = resource_status if status == "连接成功" else status
+            if status != prev_conn_status and not key:
+                lvl = "INFO" if status == "连接成功" else ("ERROR" if pause else "WARN")
+                audit_log.write("连接状态", status, level=lvl, target=row["target"], redact_secrets=(row.get("password", ""),))
+            res_alert = ""
+            if status == "连接成功":
+                res_warn = (resources or {}).get("warning", "") if isinstance(resources, dict) else ""
+                if "驱动" in res_warn and "卡死" in res_warn:
+                    res_alert = res_warn
+                elif resource_status.startswith(("NPU 采集超时", "NPU 采集失败", "NPU 采集权限不足")):
+                    res_alert = resource_status
+            if res_alert != prev_res_alert:
+                row["_last_res_alert"] = res_alert
+                if res_alert:
+                    lvl = "ERROR" if "卡死" in res_alert else "WARN"
+                    audit_log.write("连接状态", res_alert, level=lvl, target=row["target"], redact_secrets=(row.get("password", ""),))
+                elif prev_res_alert and status == "连接成功":
+                    audit_log.write("连接状态", "NPU 采集已恢复正常", level="INFO", target=row["target"])
             row["due"] = float("inf") if (pause or not in_group) else due
             now_text = datetime.now().strftime("%H:%M:%S")
             row["last_checked"] = now_text

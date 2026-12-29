@@ -4,7 +4,7 @@ import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-from core import actions
+from core import actions, audit_log
 from core.platform_utils import UI_FONT
 
 class BatchDialogsMixin:
@@ -69,15 +69,20 @@ class BatchDialogsMixin:
                 if kind == "kill":
                     summary_line, detail_lines = actions.format_kill_result(output)
                     pending.put(f"{address}  {summary_line}")
+                    audit_log.write("批量操作", f"[结束 NPU 进程] {summary_line}", target=row["target"])
                     for line in detail_lines[:10]:
                         pending.put(f"    · {line}")
                     if len(detail_lines) > 10:
                         pending.put(f"    · … 等共 {len(detail_lines)} 条进程记录")
                 else:
-                    pending.put(f"{address}  命令已正常结束" if output.strip() else
-                                f"{address}  命令执行成功（通知是否被阅读无法确认）")
+                    msg = "命令已正常结束" if output.strip() else "命令执行成功（通知是否被阅读无法确认）"
+                    pending.put(f"{address}  {msg}")
+                    op_name = {"wall": "wall 通知", "cache": "释放页缓存"}.get(kind, kind)
+                    audit_log.write("批量操作", f"[{op_name}] {msg}", target=row["target"])
             except Exception as exc:
                 pending.put(f"{address}  失败或结果未确认：{exc}")
+                op_name = {"wall": "wall 通知", "cache": "释放页缓存", "kill": "结束 NPU 进程"}.get(kind, kind)
+                audit_log.write("批量操作", f"[{op_name}] 失败：{exc}", level="ERROR", target=row["target"], redact_secrets=(row.get("password", ""),))
 
         def worker(jobs, skipped_notes):
             for note in skipped_notes:

@@ -7,7 +7,7 @@ import tkinter as tk
 from datetime import datetime, timedelta
 from tkinter import filedialog, messagebox, ttk
 
-from core import exclusive
+from core import audit_log, exclusive
 from core.platform_utils import IS_MACOS, IS_WINDOWS, MONO_FONT, UI_FONT
 
 class ExclusiveDialogsMixin:
@@ -145,6 +145,7 @@ class ExclusiveDialogsMixin:
                     row.pop("auto_restore_failed", None)
                     row.pop("auto_restore_attempts", None)
                     row.pop("auto_restore_retry_at", None)
+                    audit_log.write("定时恢复", "已手动取消定时自动恢复", target=row["target"])
             self._last_schedule_notice = ""
             self.persist()
             self._sync_sleep_prevention()
@@ -159,6 +160,7 @@ class ExclusiveDialogsMixin:
                 messagebox.showerror("时间无效", str(exc), parent=dialog)
                 return
             cleanup_flag = bool(cleanup_var.get())
+            formatted_at = exclusive.format_restore_time_full(iso_target)
             for ident in eligible:
                 row = self.targets.get(ident)
                 if row and row.get("exclusive"):
@@ -168,6 +170,7 @@ class ExclusiveDialogsMixin:
                     row.pop("auto_restore_failed", None)
                     row.pop("auto_restore_attempts", None)
                     row.pop("auto_restore_retry_at", None)
+                    audit_log.write("定时恢复", f"已设置定时自动恢复：{formatted_at}", target=row["target"])
             self._last_schedule_notice = ""
             self.persist()
             self._sync_sleep_prevention()
@@ -475,6 +478,7 @@ class ExclusiveDialogsMixin:
                 except Exception as exc:
                     failed += 1
                     pending.put(("log", f"✗ [拦截] {address}  前置检查连接/执行失败：{exc}", "fail"))
+                    audit_log.write("独占锁定", f"前置安全检查连接/执行失败：{exc}", level="WARN", target=row_snapshot["target"])
                     continue
 
                 info = report.get("info") or {}
@@ -501,6 +505,7 @@ class ExclusiveDialogsMixin:
                     pending.put(("log", f"✗ [拦截] {address}  未通过安全检查，将禁止锁定：", "fail"))
                     for err_msg in errors:
                         pending.put(("log", f"    · 阻断项：{err_msg}", "fail"))
+                    audit_log.write("独占锁定", "前置安全检查被阻断：" + "；".join(errors), level="WARN", target=row_snapshot["target"])
                 for warn_msg in warnings:
                     pending.put(("log", f"    ⚠ 提示：{warn_msg}", "warn"))
 
@@ -546,8 +551,21 @@ class ExclusiveDialogsMixin:
                     done_event.wait(timeout=15)
                     effective_key = outcome["backup"].get("temp_key_path") or outcome["backup"].get("auth_key_path")
                     succeeded_targets.append((row_snapshot["target"], effective_key))
+                    sched_note = f"，定时恢复 {exclusive.format_restore_time_full(auto_restore_at)}" if auto_restore_at else ""
+                    audit_log.write(
+                        "独占锁定",
+                        f"锁定成功（踢掉 {len(outcome.get('kicked') or ())} 个连接{sched_note}）",
+                        target=row_snapshot["target"],
+                    )
                 except Exception as exc:
                     pending.put(("log", f"{address}  独占锁定失败：{exc}", "fail"))
+                    audit_log.write(
+                        "独占锁定",
+                        f"锁定失败：{exc}",
+                        level="ERROR",
+                        target=row_snapshot["target"],
+                        redact_secrets=(temp_password, row_snapshot.get("password", "")),
+                    )
             pending.put(("done", job_idents, succeeded_targets, temp_password, saved_key_path))
 
         def poll():
@@ -640,6 +658,9 @@ class ExclusiveDialogsMixin:
                             append_log(f"匹配本机私钥：{first_key}", "head")
                     else:
                         append_log("未成功锁定任何机器，请检查上方错误信息。", "fail")
+                    if used_key_path and not succeeded_targets and self._cleanup_unused_temp_key(used_key_path):
+                        append_log(f"已自动清理本次未使用的本地临时私钥：{used_key_path}", "head")
+                        audit_log.write("独占锁定", f"本次锁定 0 台成功，已自动清理未使用的本地临时私钥：{used_key_path}")
                     self.render()
                     return
             dialog.after(150, poll)
@@ -834,8 +855,16 @@ class ExclusiveDialogsMixin:
                     pending.put(("restored", ident, outcome["original_password"], outcome.get("temp_key_path"), delete_temp_keys, done_event))
                     done_event.wait(timeout=15)
                     restored_count += 1
+                    audit_log.write("独占恢复", "手动恢复解锁成功（原始公钥与密码已还原）", target=row_snapshot["target"])
                 except Exception as exc:
                     pending.put(("log", f"{address}  恢复解锁失败：{exc}"))
+                    audit_log.write(
+                        "独占恢复",
+                        f"手动恢复解锁失败：{exc}",
+                        level="ERROR",
+                        target=row_snapshot["target"],
+                        redact_secrets=(row_snapshot.get("password", ""),),
+                    )
             pending.put(("done", job_idents, restored_count))
 
         def poll():
@@ -864,17 +893,9 @@ class ExclusiveDialogsMixin:
                         row["due"] = 0
                         self.persist()
                         self._sync_sleep_prevention()
-                        if delete_temp_keys and temp_key_path:
-                            still_used = any(
-                                (other.get("exclusive") or {}).get("temp_key_path") == temp_key_path
-                                for other in self.targets.values()
-                            )
-                            if not still_used and os.path.isfile(temp_key_path):
-                                try:
-                                    os.unlink(temp_key_path)
-                                    append_log(f"已清理不再使用的本地临时私钥：{temp_key_path}")
-                                except OSError:
-                                    pass
+                        if delete_temp_keys and self._cleanup_unused_temp_key(temp_key_path):
+                            append_log(f"已清理不再使用的本地临时私钥：{temp_key_path}")
+                            audit_log.write("独占恢复", f"已清理不再共用的本地临时私钥：{temp_key_path}", target=row["target"])
                         self.refresh_overview()
                         self.render()
                     done_event.set()
