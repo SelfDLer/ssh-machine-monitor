@@ -189,13 +189,29 @@ class TableInteractionMixin:
         self.table.selection_set(self.table.get_children())
         return "break"
 
-    def make_table(self, parent, columns, widths, height, expand=False):
+    def make_table(self, parent, columns, widths, height, expand=False, tree_first_column=False):
         container = ttk.Frame(parent)
         container.pack(fill="both", expand=expand)
-        table = ttk.Treeview(container, columns=columns, show="headings", height=height, selectmode="browse")
-        for name, width in zip(columns, widths):
-            table.heading(name, text=name, anchor="center")
-            table.column(name, width=width, minwidth=45, anchor="center")
+        if tree_first_column:
+            table = ttk.Treeview(
+                container,
+                columns=columns,
+                displaycolumns=columns[1:],
+                show="tree headings",
+                height=height,
+                selectmode="browse",
+                style="Fleet.Treeview",
+            )
+            table.heading("#0", text=columns[0], anchor="center")
+            table.column("#0", width=widths[0], minwidth=130, anchor="w")
+            for name, width in zip(columns[1:], widths[1:]):
+                table.heading(name, text=name, anchor="center")
+                table.column(name, width=width, minwidth=45, anchor="center")
+        else:
+            table = ttk.Treeview(container, columns=columns, show="headings", height=height, selectmode="browse")
+            for name, width in zip(columns, widths):
+                table.heading(name, text=name, anchor="center")
+                table.column(name, width=width, minwidth=45, anchor="center")
         scroll = ttk.Scrollbar(container, command=table.yview)
         table.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
@@ -211,8 +227,11 @@ class TableInteractionMixin:
 
         table.configure(xscrollcommand=_sync_hscroll)
         table.pack(fill="both", expand=True)
-        table.tag_configure("busy", foreground="#854d0e", background="#fef9c3", font=(UI_FONT, 10))
-        table.tag_configure("error", foreground="#b91c1c", background="#fecaca", font=(UI_FONT, 10, "bold"))
+        table.tag_configure("busy", foreground="#c2410c", background="#fff7ed", font=(UI_FONT, 10, "bold"))
+        if tree_first_column:
+            table.tag_configure("error", foreground="#5b6b7d")
+        else:
+            table.tag_configure("error", foreground="#b91c1c", background="#fef2f2", font=(UI_FONT, 10, "bold"))
         table.tag_configure("ok", foreground="#147861")
         table.tag_configure("unknown", foreground="#5b6b7d")
         return table

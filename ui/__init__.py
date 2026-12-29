@@ -5,6 +5,7 @@ from ui.dialogs_groups import GroupDialogsMixin
 from ui.dialogs_logs import LogViewerMixin
 from ui.dialogs_ssh_keys import SshKeysDialogsMixin
 from ui.process_panel import ProcessPanelMixin
+from ui.status_icons import build_status_icons
 from ui.table_interaction import TableInteractionMixin
 
 __all__ = [
@@ -16,4 +17,5 @@ __all__ = [
     "ProcessPanelMixin",
     "SshKeysDialogsMixin",
     "TableInteractionMixin",
+    "build_status_icons",
 ]

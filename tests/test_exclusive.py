@@ -729,35 +729,53 @@ class ExclusiveIntegrationTests(unittest.TestCase):
             app.events.put(("1", "连接成功", None, False, snapshot, "采集成功"))
             app.tick()
             self.assertEqual(app.table.set("1", "占用状态"), "有进程占用")
+            self.assertEqual(app.table.set("1", "地址"), "10.0.0.1:22")
+            self.assertEqual(app.table.item("1", "text"), "10.0.0.1:22")
             fg_map = module["ttk"].Style(root).map("Treeview", "foreground")
             self.assertFalse(any("selected" in str(state) for state, _ in fg_map))
-            self.assertEqual(str(app.table.tag_configure("busy", "foreground")), "#854d0e")
-            self.assertEqual(str(app.table.tag_configure("busy", "background")), "#fef9c3")
+            self.assertEqual(str(app.table.tag_configure("busy", "foreground")), "#c2410c")
+            self.assertEqual(str(app.table.tag_configure("busy", "background")), "#fff7ed")
+            self.assertEqual(app.table.item("1", "image"), (str(app._status_icons["none"]),))
 
-            # 1st & 2nd transient timeouts retain last snapshot.
+            # 1st & 2nd transient timeouts retain last snapshot without flashing error icon.
             for attempt in (1, 2):
                 app.events.put(("1", "连接成功", None, False, None, "NPU 采集超时（SSH 已连接）：超过 28 秒"))
                 app.tick()
                 self.assertEqual(app.targets["1"]["resources"], snapshot)
                 self.assertIn(f"第 {attempt} 次", app.targets["1"]["resource_status"])
+                self.assertEqual(app.table.item("1", "image"), (str(app._status_icons["none"]),))
 
-            # 3rd consecutive timeout clears stale snapshot and marks overview as timeout error.
+            # 3rd consecutive timeout clears stale snapshot, shows error triangle icon, and keeps neutral row color.
             app.events.put(("1", "连接成功", None, False, None, "NPU 采集超时（SSH 已连接）：超过 28 秒"))
             app.tick()
             self.assertIsNone(app.targets["1"]["resources"])
             self.assertEqual(app.table.set("1", "占用状态"), "采集超时")
             self.assertEqual(app.table.item("1", "tags"), ("error",))
-            self.assertEqual(str(app.table.tag_configure("error", "foreground")), "#b91c1c")
+            self.assertEqual(str(app.table.tag_configure("error", "foreground")), "#5b6b7d")
+            self.assertEqual(str(app.table.tag_configure("error", "background")), "")
+            self.assertEqual(app.table.item("1", "image"), (str(app._status_icons["error"]),))
 
-            # D-state driver hang highlights clearly as 驱动卡死 with error tag.
+            # D-state driver hang shows error triangle icon; combining with exclusive lock shows both icons.
             app.events.put(("1", "连接成功", None, False, d_res, d_res["warning"]))
             app.tick()
             self.assertEqual(app.table.set("1", "占用状态"), "驱动卡死")
             self.assertEqual(app.table.item("1", "tags"), ("error",))
+            self.assertEqual(app.table.item("1", "image"), (str(app._status_icons["error"]),))
             self.assertIn("采集异常 1 台", app.summary.cget("text"))
 
-            # Unhealthy NPU (health != OK) classifies as error in both main table and device table,
-            # and busy vs error tags stay visually distinct (different fg, bg, and bold weight).
+            app.targets["1"]["exclusive"] = {"state": "locked", "original_password": "orig"}
+            app.refresh_overview()
+            self.assertEqual(app.table.item("1", "image"), (str(app._status_icons["error_lock"]),))
+
+            # Healthy locked busy row keeps busy color and displays lock icon only.
+            app.events.put(("1", "连接成功", None, False, snapshot, "采集成功"))
+            app.tick()
+            self.assertEqual(app.table.item("1", "tags"), ("busy",))
+            self.assertEqual(app.table.item("1", "image"), (str(app._status_icons["lock"]),))
+
+            # Unhealthy busy NPU keeps busy row color, shows error+lock badge (or error when unlocked),
+            # counts as abnormal in summary, and highlights the unhealthy card red in device_table.
+            app.targets["1"]["exclusive"] = None
             unhealthy = {
                 "devices": [{"id": "0", "name": "Ascend950", "occupation": "被占用", "health": "Warning",
                              "utilization": "20", "memory": "1024 / 65536", "temperature": "55", "power": "180"}],
@@ -768,22 +786,22 @@ class ExclusiveIntegrationTests(unittest.TestCase):
             app.events.put(("1", "连接成功", None, False, unhealthy, "采集成功"))
             app.tick()
             self.assertEqual(app.table.set("1", "占用状态"), "有进程占用 · 健康异常")
-            self.assertEqual(app.table.item("1", "tags"), ("error",))
+            self.assertEqual(app.table.item("1", "tags"), ("busy",))
+            self.assertEqual(app.table.item("1", "image"), (str(app._status_icons["error"]),))
+            self.assertIn("采集异常 1 台", app.summary.cget("text"))
             app.table.selection_set("1")
             app.render()
             dev_ids = app.device_table.get_children()
             self.assertEqual(len(dev_ids), 1)
             self.assertEqual(app.device_table.item(dev_ids[0], "tags"), ("error",))
-            self.assertNotEqual(
-                str(app.table.tag_configure("busy", "foreground")),
-                str(app.table.tag_configure("error", "foreground")),
-            )
-            self.assertNotEqual(
-                str(app.table.tag_configure("busy", "background")),
-                str(app.table.tag_configure("error", "background")),
-            )
-            self.assertNotIn("bold", str(app.table.tag_configure("busy", "font")))
-            self.assertIn("bold", str(app.table.tag_configure("error", "font")))
+            self.assertEqual(str(app.device_table.tag_configure("error", "foreground")), "#b91c1c")
+
+            # Connection failure / paused state also shows error triangle icon without coloring row as busy.
+            app.targets["1"]["resources"] = None
+            app.targets["1"]["paused"] = True
+            app.refresh_overview()
+            self.assertEqual(app.table.item("1", "tags"), ("unknown",))
+            self.assertEqual(app.table.item("1", "image"), (str(app._status_icons["error"]),))
         finally:
             root.destroy()
             gc.collect()

@@ -34,6 +34,7 @@ from ui import (
     ProcessPanelMixin,
     SshKeysDialogsMixin,
     TableInteractionMixin,
+    build_status_icons,
 )
 
 
@@ -89,6 +90,23 @@ class Monitor(
         style.configure("Treeview", rowheight=30, background="white", fieldbackground="white", borderwidth=0)
         style.configure("Treeview.Heading", padding=7, background="#e8eef6", foreground="#52667f", relief="flat")
         style.map("Treeview", background=[("selected", "#dbeafe")], foreground=[("disabled", "#999999")])
+        style.configure("Fleet.Treeview", rowheight=30, background="white", fieldbackground="white", borderwidth=0, indent=0)
+        style.map("Fleet.Treeview", background=[("selected", "#dbeafe")], foreground=[("disabled", "#999999")])
+        style.layout(
+            "Fleet.Treeview.Item",
+            [
+                (
+                    "Treeitem.padding",
+                    {
+                        "sticky": "nswe",
+                        "children": [
+                            ("Treeitem.image", {"side": "left", "sticky": ""}),
+                            ("Treeitem.text", {"sticky": "nswe"}),
+                        ],
+                    },
+                )
+            ],
+        )
         style.configure("TNotebook", background="#f3f6fa", borderwidth=0)
         style.configure("TNotebook.Tab", padding=(14, 5), background="#e8eef6")
         style.map("TNotebook.Tab", background=[("selected", "#ffffff")])
@@ -169,14 +187,16 @@ class Monitor(
             "进程数": "进程数",
             "最近检测": "最近检测",
         }
+        self._status_icons = build_status_icons(root)
         self.sort_column = "地址"
         self.sort_reverse = False
         self.table = self.make_table(
             fleet,
             tuple(self._column_labels.keys()),
-            (145, 105, 112, 125, 115, 112, 92, 92, 122, 66, 84),
+            (176, 105, 112, 125, 115, 112, 92, 92, 122, 66, 84),
             5,
             expand=True,
+            tree_first_column=True,
         )
         self._update_sort_headings()
         self.table.configure(selectmode="extended")
@@ -542,7 +562,7 @@ class Monitor(
                 values[0] = "采集超时"
             elif resource_status.startswith("NPU 采集"):
                 values[0] = "采集异常"
-        if values[0] in ("驱动卡死", "采集异常", "采集超时") or "异常" in values[0]:
+        if values[0] in ("驱动卡死", "采集异常", "采集超时"):
             tag = "error"
         elif values[0].startswith(("有进程占用", "有负载")):
             tag = "busy"
@@ -551,6 +571,30 @@ class Monitor(
         else:
             tag = "ok"
         return tuple(values), tag
+
+    def row_status_flags(self, row, values=None, tag=None):
+        if values is None or tag is None:
+            values, tag = self.row_status_summary(row)
+        info = row.get("exclusive") or None
+        is_locked = bool(info)
+        is_collection_error = tag == "error" or "异常" in values[0]
+        is_conn_error = bool(row.get("paused")) or int(row.get("failures", 0) or 0) > 0
+        is_exclusive_error = bool(info) and (
+            info.get("state") != "locked"
+            or bool(row.get("auto_restore_missed"))
+            or bool(row.get("auto_restore_failed"))
+        )
+        return (is_collection_error or is_conn_error or is_exclusive_error), is_locked
+
+    def row_badge_key(self, row, values=None, tag=None):
+        is_error, is_locked = self.row_status_flags(row, values=values, tag=tag)
+        if is_error and is_locked:
+            return "error_lock"
+        if is_error:
+            return "error"
+        if is_locked:
+            return "lock"
+        return "none"
 
     def column_sort_value(self, row, column):
         values, _ = self.row_status_summary(row)
@@ -619,7 +663,8 @@ class Monitor(
             arrow = ""
             if col == self.sort_column:
                 arrow = " ▼" if self.sort_reverse else " ▲"
-            self.table.heading(col, text=label + arrow, anchor="center", command=lambda c=col: self.sort_by_column(c))
+            heading_id = "#0" if col == "地址" else col
+            self.table.heading(heading_id, text=label + arrow, anchor="center", command=lambda c=col: self.sort_by_column(c))
 
     def sort_by_column(self, column):
         if column not in self._column_labels:
@@ -722,14 +767,22 @@ class Monitor(
         address = f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"
         status_text = row.get("display_status") or ("已暂停" if row["paused"] else "等待连接")
         last_checked = row.get("last_checked", "—")
-        self.table.insert("", index, iid=ident, values=(
-            address,
-            self.format_groups(row),
-            status_text,
-            self.exclusive_label(row),
-            "未知", "—", "—", "—", "—", "—",
-            last_checked,
-        ))
+        badge_key = self.row_badge_key(row)
+        self.table.insert(
+            "",
+            index,
+            iid=ident,
+            text=address,
+            image=self._status_icons[badge_key],
+            values=(
+                address,
+                self.format_groups(row),
+                status_text,
+                self.exclusive_label(row),
+                "未知", "—", "—", "—", "—", "—",
+                last_checked,
+            ),
+        )
 
     def rebuild_table(self, keep_selection=True):
         previous_selection = list(self.table.selection()) if keep_selection else []
@@ -1087,15 +1140,19 @@ class Monitor(
         abnormal = 0
         for ident, row in visible:
             values, tag = self.row_status_summary(row)
-            if tag == "error":
+            if tag == "error" or "异常" in values[0]:
                 abnormal += 1
             if not self.table.exists(ident):
                 continue
+            ip, port, _user = row["target"]
+            address = f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"
+            badge_key = self.row_badge_key(row, values=values, tag=tag)
+            self.table.set(ident, "地址", address)
             self.table.set(ident, "分组", self.format_groups(row))
             self.table.set(ident, "独占状态", self.exclusive_label(row))
             for column, value in zip(("占用状态", "占用 NPU", "负载未归属", "平均利用率", "显存 GiB", "进程数"), values):
                 self.table.set(ident, column, value)
-            self.table.item(ident, tags=(tag,))
+            self.table.item(ident, text=address, image=self._status_icons[badge_key], tags=(tag,))
         if self.active_group == storage.ALL_GROUP:
             prefix = f"机器 {len(visible_rows)} 台"
         else:
