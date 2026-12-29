@@ -1,10 +1,10 @@
 # 多机 SSH 连接监控
 
-## v0.11.4 右键菜单分层打磨、顶部工具栏精简与 macOS CI 升级（`macos-26`）
+## v0.11.4 右键菜单分块优化、脱敏运行日志与双端解耦自动发布
 
-- **顶部工具栏精简 & 右键菜单分层重构**：将原右上角的「编辑连接」与「连接与凭据」统一收口至右键菜单，使所有针对选中机器的操作全部就地触达；右键一级菜单仅保留高频操作（登录、`连接与凭据…`、重连、独占锁定/恢复/定时、`结束 NPU 占用进程…`、移除），将低频运维与配置按语义收纳为 **`主机维护 ▸`**（释放页缓存、发送 wall 通知）与 **`机器配置 ▸`**（编辑连接、设置分组、管理/推送公钥）两个二级子菜单，刷新防闪烁机制同步覆盖子菜单。
+- **顶部工具栏精简 & 右键菜单按语义分块**：将原右上角的「编辑连接」与「连接与凭据」统一收口至右键菜单，使所有针对选中机器的操作一步直达；右键菜单保持全平铺、用分隔线清晰划为 5 块（连接与查看 / 独占管理 / 远程操作 / 机器配置 / 底部移除），告别割裂感与子菜单悬停操作。
 - **轻量自动轮转脱敏运行日志 & 孤儿临时私钥自动清理**：新增 [core/audit_log.py](core/audit_log.py) 与顶部「运行日志」查看器（支持按分类/级别筛选、复制、打开日志目录与清空）；仅记录连接状态变更、驱动卡死/采集告警、独占锁定/恢复、定时恢复、批量操作与公钥变更（不刷 10 秒常规正常轮询），自动脱敏密码、`/etc/shadow` 哈希与私钥内容并按单文件 1 MB × 3 份自动轮转（上限约 3 MB）；同时修复整批独占锁定 0 台成功时自动清理未使用的本地临时私钥文件。
-- 将 [.github/workflows/release-build.yml](.github/workflows/release-build.yml) 的 `build-macos-arm64` 构建节点从容易排队超时的 `macos-15` 切换为 GitHub 主力 Apple Silicon 镜像 **`macos-26`**（Python 3.13 arm64），并在 `workflow_dispatch` 手动触发中支持按需选择 `macos-26` / `macos-latest` / `macos-15`。
+- **双平台解耦发布 & macOS 抢位超时自动重试**：将 [.github/workflows/release-build.yml](.github/workflows/release-build.yml) 升级为 `macos-26`（Python 3.13 arm64，手动触发支持选 `macos-26` / `macos-latest` / `macos-15`）并拆分为 `publish-windows-release` 与 `publish-macos-release` 各自独立上传同一 Release（Windows 1 分钟内先上线，不被 Mac 排队阻塞）；新增 [.github/workflows/retry-macos-capacity.yml](.github/workflows/retry-macos-capacity.yml)，精确识别仅因 GitHub 免费 Mac 池排队超时未分配到机器的失败，自动间隔重试失败的 Mac 任务最多 5 次（绝不对真实代码/测试报错死循环）。
 
 ## v0.11.3 macOS arm64 原生支持、SSH 长连接复用、统一连接凭据与模块化重构
 
