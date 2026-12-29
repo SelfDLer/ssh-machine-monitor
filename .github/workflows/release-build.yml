@@ -6,7 +6,7 @@ on:
       version:
         description: "Release version (without leading v)"
         required: false
-        default: "0.11.4"
+        default: "0.11.5"
       macos_runner:
         description: "macOS arm64 runner image"
         required: false
@@ -63,7 +63,7 @@ jobs:
           elif [[ -n "${{ github.event.inputs.version }}" ]]; then
             VER="${{ github.event.inputs.version }}"
           else
-            VER="0.11.4"
+            VER="0.11.5"
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
 
@@ -141,7 +141,7 @@ jobs:
           elif [[ -n "${{ github.event.inputs.version }}" ]]; then
             VER="${{ github.event.inputs.version }}"
           else
-            VER="0.11.4"
+            VER="0.11.5"
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
 

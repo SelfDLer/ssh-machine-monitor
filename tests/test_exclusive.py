@@ -731,7 +731,8 @@ class ExclusiveIntegrationTests(unittest.TestCase):
             self.assertEqual(app.table.set("1", "占用状态"), "有进程占用")
             fg_map = module["ttk"].Style(root).map("Treeview", "foreground")
             self.assertFalse(any("selected" in str(state) for state, _ in fg_map))
-            self.assertEqual(str(app.table.tag_configure("busy", "foreground")), "#c2410c")
+            self.assertEqual(str(app.table.tag_configure("busy", "foreground")), "#854d0e")
+            self.assertEqual(str(app.table.tag_configure("busy", "background")), "#fef9c3")
 
             # 1st & 2nd transient timeouts retain last snapshot.
             for attempt in (1, 2):
@@ -754,6 +755,35 @@ class ExclusiveIntegrationTests(unittest.TestCase):
             self.assertEqual(app.table.set("1", "占用状态"), "驱动卡死")
             self.assertEqual(app.table.item("1", "tags"), ("error",))
             self.assertIn("采集异常 1 台", app.summary.cget("text"))
+
+            # Unhealthy NPU (health != OK) classifies as error in both main table and device table,
+            # and busy vs error tags stay visually distinct (different fg, bg, and bold weight).
+            unhealthy = {
+                "devices": [{"id": "0", "name": "Ascend950", "occupation": "被占用", "health": "Warning",
+                             "utilization": "20", "memory": "1024 / 65536", "temperature": "55", "power": "180"}],
+                "processes": [{"device": "0", "pid": 88, "name": "python", "memory": "1024", "cwd": "/work"}],
+                "raw": "",
+                "warning": "",
+            }
+            app.events.put(("1", "连接成功", None, False, unhealthy, "采集成功"))
+            app.tick()
+            self.assertEqual(app.table.set("1", "占用状态"), "有进程占用 · 健康异常")
+            self.assertEqual(app.table.item("1", "tags"), ("error",))
+            app.table.selection_set("1")
+            app.render()
+            dev_ids = app.device_table.get_children()
+            self.assertEqual(len(dev_ids), 1)
+            self.assertEqual(app.device_table.item(dev_ids[0], "tags"), ("error",))
+            self.assertNotEqual(
+                str(app.table.tag_configure("busy", "foreground")),
+                str(app.table.tag_configure("error", "foreground")),
+            )
+            self.assertNotEqual(
+                str(app.table.tag_configure("busy", "background")),
+                str(app.table.tag_configure("error", "background")),
+            )
+            self.assertNotIn("bold", str(app.table.tag_configure("busy", "font")))
+            self.assertIn("bold", str(app.table.tag_configure("error", "font")))
         finally:
             root.destroy()
             gc.collect()

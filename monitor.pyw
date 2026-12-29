@@ -51,7 +51,7 @@ class Monitor(
 
     def __init__(self, root):
         self.root = root
-        root.title("Ascend 机器监控 v0.11.4")
+        root.title("Ascend 机器监控 v0.11.5")
         root.minsize(960, 620)
         root.configure(bg="#f3f6fa")
         self.center_window(root, 1280, 840)
@@ -62,7 +62,7 @@ class Monitor(
         has_missed_schedules = self._load_saved_state()
         self.refresh_group_selector()
         self._sync_sleep_prevention()
-        audit_log.write("系统", f"启动 Ascend 机器监控 v0.11.4（已载入 {len(self.targets)} 台机器，当前分组：{self.active_group}）")
+        audit_log.write("系统", f"启动 Ascend 机器监控 v0.11.5（已载入 {len(self.targets)} 台机器，当前分组：{self.active_group}）")
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         if has_missed_schedules:
             root.after(450, self._notify_missed_schedules)
@@ -542,9 +542,9 @@ class Monitor(
                 values[0] = "采集超时"
             elif resource_status.startswith("NPU 采集"):
                 values[0] = "采集异常"
-        if values[0] in ("驱动卡死", "采集异常", "采集超时"):
+        if values[0] in ("驱动卡死", "采集异常", "采集超时") or "异常" in values[0]:
             tag = "error"
-        elif values[0].startswith(("有进程占用", "有负载")) or "异常" in values[0]:
+        elif values[0].startswith(("有进程占用", "有负载")):
             tag = "busy"
         elif values[0] == "未知":
             tag = "unknown"
@@ -1158,10 +1158,16 @@ class Monitor(
         devices = data.get("devices", [])
         processes = data.get("processes", [])
         for device in devices:
+            if device.get("health") and device["health"] != "OK":
+                dev_tag = "error"
+            elif device["occupation"] != "未发现占用进程":
+                dev_tag = "busy"
+            else:
+                dev_tag = "ok"
             self.device_table.insert("", "end", values=(
                 device["id"], device["name"], device["occupation"], device["health"],
                 device["utilization"], device["memory"], device["temperature"], device["power"]),
-                tags=("busy" if device["occupation"] != "未发现占用进程" else "ok",))
+                tags=(dev_tag,))
         for index, process in enumerate(processes):
             self.process_table.insert("", "end", iid=str(index), values=(
                 process["device"], process["pid"], process["name"], process["memory"], process["cwd"]))

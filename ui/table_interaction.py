@@ -211,8 +211,8 @@ class TableInteractionMixin:
 
         table.configure(xscrollcommand=_sync_hscroll)
         table.pack(fill="both", expand=True)
-        table.tag_configure("busy", foreground="#c2410c", background="#fff7ed", font=(UI_FONT, 10, "bold"))
-        table.tag_configure("error", foreground="#b91c1c", background="#fef2f2", font=(UI_FONT, 10, "bold"))
+        table.tag_configure("busy", foreground="#854d0e", background="#fef9c3", font=(UI_FONT, 10))
+        table.tag_configure("error", foreground="#b91c1c", background="#fecaca", font=(UI_FONT, 10, "bold"))
         table.tag_configure("ok", foreground="#147861")
         table.tag_configure("unknown", foreground="#5b6b7d")
         return table
