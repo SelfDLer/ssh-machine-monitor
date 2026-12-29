@@ -64,6 +64,17 @@ class AuditLogAndCleanupTests(unittest.TestCase):
         # Prevents unit tests from writing noise into the real user AppData log file.
         with patch.dict("os.environ", {}, clear=False):
             self.assertFalse(audit_log.write("系统", "should not write to real appdata"))
+        # Normal monitor.pyw / frozen runtime MUST remain active even though paramiko/invoke loads unittest.
+        fake_main = type("MainMod", (), {"__file__": r"C:\app\monitor.pyw"})()
+        with patch.dict("sys.modules", {"__main__": fake_main}, clear=False), \
+                patch.object(audit_log.sys, "argv", ["monitor.pyw"]):
+            self.assertTrue(audit_log._logging_active())
+        with patch.object(audit_log.sys, "frozen", True, create=True), \
+                patch.object(audit_log.sys, "argv", ["MachineMonitor-v0.11.5.exe"]):
+            self.assertTrue(audit_log._logging_active())
+        with patch.object(audit_log.sys, "frozen", True, create=True), \
+                patch.object(audit_log.sys, "argv", ["MachineMonitor-v0.11.5.exe", "--smoke-test"]):
+            self.assertFalse(audit_log._logging_active())
 
     def test_monitor_log_viewer_transition_dedup_and_orphan_temp_key_cleanup(self):
         module = runpy.run_path("monitor.pyw")

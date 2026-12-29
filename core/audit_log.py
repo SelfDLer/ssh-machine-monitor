@@ -18,10 +18,29 @@ _PEM_BLOCK_RE = re.compile(
 )
 
 
+def _is_test_process():
+    if "--smoke-test" in sys.argv[1:]:
+        return True
+    if getattr(sys, "frozen", False):
+        return False
+    if "pytest" in sys.modules:
+        return True
+    main_mod = sys.modules.get("__main__")
+    main_file = str(getattr(main_mod, "__file__", "") or "").replace("\\", "/").lower()
+    if main_file.endswith(("/unittest/__main__.py", "/unittest/main.py")):
+        return True
+    if os.path.basename(main_file).startswith("test_"):
+        return True
+    argv0 = os.path.basename(str(sys.argv[0] if sys.argv else "")).lower()
+    if argv0 in ("pytest", "pytest.exe") or argv0.startswith("test_"):
+        return True
+    return False
+
+
 def _logging_active(base_dir=None):
     if base_dir is not None:
         return True
-    if "unittest" in sys.modules and os.environ.get("MONITOR_ENABLE_TEST_LOG") != "1":
+    if _is_test_process() and os.environ.get("MONITOR_ENABLE_TEST_LOG") != "1":
         return False
     return True
 
