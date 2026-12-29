@@ -600,11 +600,11 @@ class ExclusiveIntegrationTests(unittest.TestCase):
             app.tick()
             self.assertEqual(app.targets["1"]["failures"], 0)
 
-            # Locked machine disables edit button & menu lock/key actions; direct edit() is blocked cleanly.
+            # Locked machine disables edit, lock, and key actions in right-click popup.
             app.table.selection_set("1")
             app.render()
-            self.assertEqual(str(app.single_buttons[0].cget("state")), "disabled")
-            self.assertEqual(str(app.info_button.cget("state")), "normal")
+            self.assertEqual(str(app.operation_popup.entrycget("编辑连接…", "state")), "disabled")
+            self.assertEqual(str(app.operation_popup.entrycget("连接与凭据…", "state")), "normal")
             self.assertEqual(str(app.operation_popup.entrycget("一键独占锁定…", "state")), "disabled")
             self.assertEqual(str(app.operation_popup.entrycget("管理 / 推送公钥…", "state")), "disabled")
             with patch.object(module["messagebox"], "showinfo") as showinfo:
@@ -809,8 +809,10 @@ class ExclusiveIntegrationTests(unittest.TestCase):
                 self.assertEqual(popen.call_args.args[0], expected_open_cmd)
 
                 # Locked machine blocks UI edit() and backend add() blocks changing IP, port, or username.
-                self.assertEqual(str(app.single_buttons[0].cget("state")), "disabled")
-                self.assertEqual(str(app.info_button.cget("state")), "normal")
+                self.assertEqual(str(app.operation_popup.entrycget("编辑连接…", "state")), "disabled")
+                self.assertEqual(str(app.operation_popup.entrycget("连接与凭据…", "state")), "normal")
+                self.assertEqual(str(app.operation_popup.entrycget("释放 host 页缓存…", "state")), "normal")
+                self.assertEqual(str(app.operation_popup.entrycget("发送 wall 通知…", "state")), "normal")
                 with patch.object(module["messagebox"], "showinfo") as showinfo:
                     app.edit()
                 showinfo.assert_called_once()
@@ -854,8 +856,8 @@ class ExclusiveIntegrationTests(unittest.TestCase):
                 # Multi-select (mixed locked + unlocked): info enabled, edit disabled, lock/key enabled for unlocked.
                 app.table.selection_set(("1", "2"))
                 app.render()
-                self.assertEqual(str(app.single_buttons[0].cget("state")), "disabled")
-                self.assertEqual(str(app.info_button.cget("state")), "normal")
+                self.assertEqual(str(app.operation_popup.entrycget("编辑连接…", "state")), "disabled")
+                self.assertEqual(str(app.operation_popup.entrycget("连接与凭据…", "state")), "normal")
                 self.assertEqual(str(app.operation_popup.entrycget("一键独占锁定…", "state")), "normal")
                 self.assertEqual(str(app.operation_popup.entrycget("管理 / 推送公钥…", "state")), "normal")
                 self.assertEqual(str(app.operation_popup.entrycget("一键恢复解锁…", "state")), "normal")

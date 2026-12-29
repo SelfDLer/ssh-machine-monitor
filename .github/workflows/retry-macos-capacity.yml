@@ -1,0 +1,68 @@
+name: Retry macOS Runner Capacity Timeout
+
+on:
+  workflow_run:
+    workflows:
+      - "Build and Release (Windows & macOS arm64)"
+    types:
+      - completed
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  retry-if-capacity-timeout:
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt < 6
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Inspect failed attempt and rerun macOS job on runner acquisition failure
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          JOBS_JSON="$(gh api "/repos/${REPO}/actions/runs/${RUN_ID}/attempts/${ATTEMPT}/jobs")"
+          SHOULD_RETRY="$(python3 - <<'PY' "${JOBS_JSON}"
+          import json, sys
+          data = json.loads(sys.argv[1])
+          jobs = data.get("jobs") or []
+          mac_job = next((j for j in jobs if j.get("name") == "build-macos-arm64"), None)
+          if not mac_job:
+              print("no:build-macos-arm64 job not found")
+              sys.exit(0)
+          if mac_job.get("conclusion") != "failure":
+              print(f"no:build-macos-arm64 conclusion is {mac_job.get('conclusion')}")
+              sys.exit(0)
+          other_failed = [
+              j.get("name") for j in jobs
+              if j.get("name") != "build-macos-arm64"
+              and j.get("conclusion") in ("failure", "timed_out", "cancelled")
+          ]
+          if other_failed:
+              print("no:other jobs also failed: " + ", ".join(other_failed))
+              sys.exit(0)
+          steps = mac_job.get("steps") or []
+          executed_steps = [
+              s.get("name") for s in steps
+              if s.get("conclusion") is not None or s.get("status") in ("in_progress", "completed")
+          ]
+          runner_id = mac_job.get("runner_id")
+          if executed_steps or runner_id not in (0, None):
+              print(f"no:runner was acquired (runner_id={runner_id}, executed_steps={len(executed_steps)})")
+              sys.exit(0)
+          print("yes:runner acquisition capacity failure confirmed")
+          PY
+          )"
+          echo "Decision: ${SHOULD_RETRY}"
+          if [[ "${SHOULD_RETRY}" == yes:* ]]; then
+            echo "Waiting 120s before re-queuing failed macOS job (attempt ${ATTEMPT} -> $((ATTEMPT + 1)))..."
+            sleep 120
+            gh run rerun "${RUN_ID}" --repo "${REPO}" --failed
+          fi

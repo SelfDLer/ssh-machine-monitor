@@ -8,7 +8,7 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from core import exclusive, ssh_keys
+from core import audit_log, exclusive, ssh_keys
 from core.platform_utils import MONO_FONT, UI_FONT
 
 class SshKeysDialogsMixin:
@@ -622,11 +622,14 @@ class SshKeysDialogsMixin:
                             bits.append(f"免密验证提示：{res['verify_error']}")
                         if bind_priv_path:
                             bits.append("已绑定本地私钥")
-                        pending.put(("log", f"{addr}  ✓ {'，'.join(bits) or '完成'}（当前共 {res['total_keys']} 把公钥）"))
+                        summary_txt = "，".join(bits) or "完成"
+                        pending.put(("log", f"{addr}  ✓ {summary_txt}（当前共 {res['total_keys']} 把公钥）"))
+                        audit_log.write("公钥管理", f"{summary_txt}（当前共 {res['total_keys']} 把公钥）", target=r_snap["target"])
                         pending.put(("host_done", ident, bind_priv_path, remove_id_set))
                         return True
                     except Exception as exc:
                         pending.put(("log", f"{addr}  ✗ 失败：{exc}"))
+                        audit_log.write("公钥管理", f"公钥变更失败：{exc}", level="ERROR", target=r_snap["target"], redact_secrets=(r_snap.get("password", ""),))
                         return False
 
                 workers = min(6, max(1, len(eligible)))

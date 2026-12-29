@@ -1,5 +1,11 @@
 # 多机 SSH 连接监控
 
+## v0.11.4 右键菜单分块优化、脱敏运行日志与双端解耦自动发布
+
+- **顶部工具栏精简 & 右键菜单按语义分块**：将原右上角的「编辑连接」与「连接与凭据」统一收口至右键菜单，使所有针对选中机器的操作一步直达；右键菜单保持全平铺、用分隔线清晰划为 5 块（连接与查看 / 独占管理 / 远程操作 / 机器配置 / 底部移除），告别割裂感与子菜单悬停操作。
+- **轻量自动轮转脱敏运行日志 & 孤儿临时私钥自动清理**：新增 [core/audit_log.py](core/audit_log.py) 与顶部「运行日志」查看器（支持按分类/级别筛选、复制、打开日志目录与清空）；仅记录连接状态变更、驱动卡死/采集告警、独占锁定/恢复、定时恢复、批量操作与公钥变更（不刷 10 秒常规正常轮询），自动脱敏密码、`/etc/shadow` 哈希与私钥内容并按单文件 1 MB × 3 份自动轮转（上限约 3 MB）；同时修复整批独占锁定 0 台成功时自动清理未使用的本地临时私钥文件。
+- **双平台解耦发布 & macOS 抢位超时自动重试**：将 [.github/workflows/release-build.yml](.github/workflows/release-build.yml) 升级为 `macos-26`（Python 3.13 arm64，手动触发支持选 `macos-26` / `macos-latest` / `macos-15`）并拆分为 `publish-windows-release` 与 `publish-macos-release` 各自独立上传同一 Release（Windows 1 分钟内先上线，不被 Mac 排队阻塞）；新增 [.github/workflows/retry-macos-capacity.yml](.github/workflows/retry-macos-capacity.yml)，精确识别仅因 GitHub 免费 Mac 池排队超时未分配到机器的失败，自动间隔重试失败的 Mac 任务最多 5 次（绝不对真实代码/测试报错死循环）。
+
 ## v0.11.3 macOS arm64 原生支持、SSH 长连接复用、统一连接凭据与模块化重构
 
 基于 `v0.11.1`（`main`）在完整保留独占锁定、定时恢复、智能停进程、批量公钥管理与多分组监控等全部功能的前提下，升级为全功能双平台版本并完成目录与长连接架构重构：
@@ -8,7 +14,7 @@
   - 凭据存储与加密跨平台化：Windows 继续使用 `%LOCALAPPDATA%\MachineMonitor\` 与 DPAPI；macOS 自动使用 `~/Library/Application Support/MachineMonitor/` 并结合 **macOS 钥匙串（Keychain）+ AES-256-GCM**（复用已有 `cryptography`，零新增依赖）加密保存密码与独占备份（无钥匙串环境自动降级为 `0600` 本地密钥文件）；
   - 原生交互适配：支持 `Terminal.app` 一键打开 SSH 登录、Finder 打开密钥目录、`fcntl.flock` 单实例锁、`caffeinate -i` 定时恢复防空闲睡眠、`Button-2` / `Ctrl+Click` 右键菜单、`Cmd+A` / `Cmd` 多选、触控板平滑滚轮与 `PingFang SC` / `Menlo` 字体。
 - **Windows + macOS arm64 双平台 GitHub Actions 自动测试、打包与 Release 发布**：
-  - 新增 [.github/workflows/release-build.yml](.github/workflows/release-build.yml) 与本地打包脚本 [scripts/build_macos.sh](scripts/build_macos.sh) / [scripts/build.cmd](scripts/build.cmd)：自动在 `windows-latest`（x64）与 `macos-15`（Apple Silicon arm64，含隔离 Keychain 测试、`lipo -archs` 架构校验、ad-hoc 签名与 `--smoke-test` 打包体启动自检）双端运行测试并构建带 `.sha256` 校验和的 `MachineMonitor-vX.Y.Z.exe`、`MachineMonitor-vX.Y.Z-macos-arm64.dmg` 与 `.zip`；推送 `v*` tag 时自动核验校验和并挂到对应 GitHub Release；
+  - 新增 [.github/workflows/release-build.yml](.github/workflows/release-build.yml) 与本地打包脚本 [scripts/build_macos.sh](scripts/build_macos.sh) / [scripts/build.cmd](scripts/build.cmd)：自动在 `windows-latest`（x64）与 `macos-26`（Apple Silicon arm64，含隔离 Keychain 测试、`lipo -archs` 架构校验、ad-hoc 签名与 `--smoke-test` 打包体启动自检）双端运行测试并构建带 `.sha256` 校验和的 `MachineMonitor-vX.Y.Z.exe`、`MachineMonitor-vX.Y.Z-macos-arm64.dmg` 与 `.zip`；推送 `v*` tag 时自动核验校验和并挂到对应 GitHub Release；
   - macOS 首次从浏览器下载打开若遇到 Gatekeeper 提示，可在终端执行一次 `xattr -cr /Applications/MachineMonitor-v0.11.3.app` 后正常双击打开。
 - **可拉伸进程详情面板与大窗查看**：进程表与详情卡片升级为可上下拖拽调整高度的分栏面板（支持拖动分隔线、抓手条或蓝色标题栏并自动记忆高度，10 秒刷新保留滚动位置），修复长路径多余空行，新增「复制」与「大窗查看 ↗」（或双击进程行）完整浏览超长命令与容器挂载。
 - **SSH 长连接保持复用与高负载握手自动重试**：当前监控分组内的机器首次连接成功后保持 SSH 长连接（开启 30 秒 `keepalive`）并复用通道进行每 10 秒 NPU 采集、前置预检、独占锁定/恢复、批量操作与公钥扫描，不再每 10 秒重复握手；切出分组、编辑、重连、移除或退出自动释放连接，遇断线无感自动重连；新建 SSH 连接遇到偶发 Banner / KEX / PAM 认证超时自动重试最多 3 次（绝不对真实密码错误重试），显著提升高负载抖动节点上的独占锁定与恢复成功率。
