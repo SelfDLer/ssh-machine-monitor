@@ -1680,6 +1680,149 @@ class HighRiskSecurityRegressionTests(unittest.TestCase):
             if root.winfo_exists():
                 root.destroy()
 
+    def test_round3_targeted_fixes_staged_schedule_unverified_state_persist_eof_and_missing_key(self):
+        import time as _time
+        from datetime import datetime, timedelta
+
+        # #4: Missing "key" field in machines.json is rejected cleanly by storage.load() as PartialLoadError.
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = Path(directory) / "machines.json"
+            storage.save([dict(target=("10.0.0.1", 22, "root"), password="pw1", key="SHA256:ok")], cfg)
+            raw_items = json.loads(cfg.read_text(encoding="utf-8"))
+            raw_items[0].pop("key")
+            cfg.write_text(json.dumps(raw_items), encoding="utf-8")
+            with self.assertRaises(storage.PartialLoadError) as ctx:
+                storage.load(cfg)
+            self.assertEqual(len(ctx.exception.rows), 0)
+            self.assertEqual(len(ctx.exception.errors), 1)
+
+        # #6: Empty EOFError() during kick_others sets non-empty kick_error ("EOFError") while staying locked.
+        row_eof = {"target": ("10.0.0.2", 22, "root"), "password": "old", "key": "SHA256:k"}
+        sock_e, tr_e = MagicMock(), MagicMock()
+
+        def fake_exec_eof(_t, _cmd, **kwargs):
+            lbl = kwargs.get("label", "")
+            if "备份原始凭据" in lbl:
+                return json.dumps(self._sample_stage_response())
+            if "替换密钥与密码" in lbl:
+                return json.dumps({"ok": True, "removed_ak2": False, "kicked": [], "kept_same_ip": []})
+            raise EOFError()
+
+        with patch.object(exclusive, "_open_transport", return_value=(sock_e, tr_e)), \
+                patch.object(npu, "execute", side_effect=fake_exec_eof), \
+                patch.object(exclusive, "verify_password_login", return_value=True):
+            res_eof = exclusive.lock_machine(row_eof, "NewTempPass!99", SAMPLE_PUBKEY, kick_others=True)
+        self.assertEqual(res_eof["backup"]["state"], "locked")
+        self.assertEqual(res_eof["kick_error"], "EOFError")
+        self.assertEqual(res_eof["backup"]["kick_error"], "EOFError")
+
+        module = runpy.run_path("monitor.pyw")
+        root = module["tk"].Tk()
+        root.withdraw()
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                temp_key = Path(directory) / "keep_on_persist_fail.key"
+                temp_key.write_text("dummy", encoding="utf-8")
+                now = datetime.now().astimezone()
+                past_iso = (now - timedelta(minutes=10)).isoformat(timespec="seconds")
+                future_iso = (now + timedelta(hours=1)).isoformat(timespec="seconds")
+
+                # NEW-6: Staged record with auto_restore_at must NEVER trigger missed-schedule or auto-restore!
+                staged_row = {
+                    "target": ("10.0.0.3", 22, "root"),
+                    "password": "orig3",
+                    "key": "known",
+                    "due": float("inf"),
+                    "exclusive": {
+                        "state": "staged",
+                        "original_password": "orig3",
+                        "temp_password": "temp3",
+                        "auto_restore_at": past_iso,
+                    },
+                }
+                with patch.object(storage, "load", return_value=[staged_row]), \
+                        patch.object(storage, "load_groups", return_value={"groups": [], "active_group": storage.ALL_GROUP}), \
+                        patch.object(module["Monitor"], "_sync_sleep_prevention"):
+                    app = module["Monitor"](root)
+                self.assertFalse(app.targets["1"].get("auto_restore_missed", False))
+                with patch.object(exclusive, "restore_machine") as restore_mock:
+                    app._check_scheduled_restores(now=now + timedelta(hours=2))
+                    restore_mock.assert_not_called()
+
+                # NEW-7: verify_failed clears credentials_active & auto_restore_at so connection info shows
+                # original password & verify error, and schedule menu entry is disabled.
+                app.persist = Mock(return_value=True)
+                app.insert({
+                    "target": ("10.0.0.4", 22, "root"),
+                    "password": "temp4",
+                    "key": "known",
+                    "due": float("inf"),
+                    "exclusive": {
+                        "state": "locked",
+                        "credentials_active": True,
+                        "original_password": "orig4",
+                        "temp_password": "temp4",
+                        "auto_restore_at": future_iso,
+                        "temp_key_path": str(temp_key),
+                    },
+                })
+                with patch.object(
+                    exclusive,
+                    "restore_machine",
+                    side_effect=exclusive.RestoreVerificationError("orig pw rejected"),
+                ):
+                    app._check_scheduled_restores(now=now + timedelta(hours=2))
+                    deadline = _time.monotonic() + 3.0
+                    while app._auto_restore_running and _time.monotonic() < deadline:
+                        app._drain_auto_restore_events()
+                        _time.sleep(0.02)
+                    app._drain_auto_restore_events()
+
+                ex4 = app.targets["2"]["exclusive"]
+                self.assertEqual(ex4["state"], "restore_unverified")
+                self.assertFalse(ex4["credentials_active"])
+                self.assertNotIn("auto_restore_at", ex4)
+                info_txt = app._build_connection_info_text([app.targets["2"]], reveal_password=True)
+                self.assertIn("备份原密码：orig4", info_txt)
+                self.assertIn("恢复验登异常：orig pw rejected", info_txt)
+                app.table.selection_set("2")
+                app.render()
+                self.assertEqual(str(app.operation_popup.entrycget("设置定时恢复…", "state")), "disabled")
+
+                # #3: When persist() returns False during auto-restore completion, temp key MUST NOT be deleted!
+                app.persist = Mock(return_value=False)
+                app.insert({
+                    "target": ("10.0.0.5", 22, "root"),
+                    "password": "temp5",
+                    "key": "known",
+                    "due": float("inf"),
+                    "exclusive": {
+                        "state": "locked",
+                        "original_password": "orig5",
+                        "temp_password": "temp5",
+                        "temp_key_path": str(temp_key),
+                        "auto_restore_at": future_iso,
+                        "auto_restore_cleanup_key": True,
+                    },
+                })
+                # Clear temp_key_path from row 2 so row 3 is the only reference to temp_key.
+                app.targets["2"]["exclusive"]["temp_key_path"] = None
+                with patch.object(
+                    exclusive,
+                    "restore_machine",
+                    return_value={"original_password": "orig5", "temp_key_path": str(temp_key), "remote": {"ok": True}, "verified": True},
+                ):
+                    app._check_scheduled_restores(now=now + timedelta(hours=2))
+                    deadline = _time.monotonic() + 3.0
+                    while app._auto_restore_running and _time.monotonic() < deadline:
+                        app._drain_auto_restore_events()
+                        _time.sleep(0.02)
+                    app._drain_auto_restore_events()
+                self.assertTrue(temp_key.exists())
+        finally:
+            if root.winfo_exists():
+                root.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

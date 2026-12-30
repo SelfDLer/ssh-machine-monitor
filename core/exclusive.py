@@ -634,7 +634,7 @@ def lock_machine(
                         "已保留独占锁定状态与新凭据，请留意是否仍有旧会话在线。"
                     )
             except Exception as kick_exc:
-                kick_error = str(kick_exc)
+                kick_error = str(kick_exc).strip() or type(kick_exc).__name__
                 log(
                     f"警告：新公钥与临时密码已生效且验证通过，但踢出其他 SSH 连接失败（{kick_error}）；"
                     "已保留独占锁定状态与新凭据，请留意是否仍有旧会话在线。"

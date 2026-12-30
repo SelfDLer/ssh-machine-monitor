@@ -440,6 +440,8 @@ def load(path=None):
             ipaddress.ip_address(ip)
             if not isinstance(port, int) or not 1 <= port <= 65535 or not isinstance(user, str):
                 raise ValueError("保存的机器信息无效")
+            if "key" not in row or (row["key"] is not None and not isinstance(row["key"], str)):
+                raise ValueError("保存的主机指纹字段缺失或无效")
             row["target"] = (ip, port, user)
             row["password"] = protect(base64.b64decode(row["password"]), decrypt=True).decode()
             row["groups"] = normalize_groups(row.get("groups"))

@@ -199,15 +199,24 @@ class ConnectionInfoMixin:
             )
             if single_confirmed:
                 pw_label = "复制临时密码"
-                copy_pw_btn = ttk.Button(action_row, text=pw_label)
-                copy_pw_btn.configure(
-                    command=lambda: self._copy_to_clipboard(
-                        self._effective_display_password(rows[0]),
+                captured_temp_pw = self._effective_display_password(rows[0])
+
+                def copy_locked_temp_pw(target_row=rows[0], snap_pw=captured_temp_pw):
+                    if not target_row.get("exclusive"):
+                        messagebox.showinfo(
+                            "独占状态已结束",
+                            "该机器已完成恢复解锁，原临时密码已失效。请关闭后重新打开「连接与凭据」查看当前密码。",
+                            parent=dialog,
+                        )
+                        return
+                    self._copy_to_clipboard(
+                        snap_pw,
                         parent=dialog,
                         button=copy_pw_btn,
                         original_label=pw_label,
                     )
-                )
+
+                copy_pw_btn = ttk.Button(action_row, text=pw_label, command=copy_locked_temp_pw)
                 copy_pw_btn.pack(side="left", padx=(0, 8))
             elif single_info:
                 temp_pw = single_info.get("temp_password", "")

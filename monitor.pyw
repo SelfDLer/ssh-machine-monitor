@@ -493,7 +493,7 @@ class Monitor(
         has_missed_schedules = False
         for row in loaded_rows:
             info = row.get("exclusive")
-            if info and info.get("auto_restore_at"):
+            if info and info.get("state") == "locked" and info.get("auto_restore_at"):
                 scheduled_dt = exclusive.parse_iso_datetime(info.get("auto_restore_at"))
                 if scheduled_dt is not None and scheduled_dt <= startup_now:
                     row["auto_restore_missed"] = True
@@ -923,7 +923,7 @@ class Monitor(
             return f"{base} · 定时已过期"
         if row.get("auto_restore_failed"):
             return f"{base} · 定时失败"
-        scheduled = info.get("auto_restore_at")
+        scheduled = info.get("auto_restore_at") if info.get("state") == "locked" else None
         if scheduled:
             short = exclusive.format_restore_time_short(scheduled)
             if short:
@@ -934,7 +934,7 @@ class Monitor(
         pending_count = 0
         for row in self.targets.values():
             info = row.get("exclusive")
-            if (info and info.get("auto_restore_at")
+            if (info and info.get("state") == "locked" and info.get("auto_restore_at")
                     and not row.get("auto_restore_missed")
                     and not row.get("auto_restore_failed")):
                 pending_count += 1
@@ -1066,9 +1066,12 @@ class Monitor(
                     row["due"] = 0 if self.is_in_active_group(row) else float("inf")
                     row["resource_status"] = f"已于 {datetime.now().strftime('%H:%M:%S')} 定时自动恢复解锁（原始公钥与密码已还原）"
                     audit_log.write("定时恢复", "自动恢复解锁成功（原始公钥与密码已还原）", target=row["target"])
-                    self.persist()
-                    if delete_temp_keys and self._cleanup_unused_temp_key(temp_key_path):
+                    persisted = bool(self.persist(include_groups=False))
+                    if persisted and delete_temp_keys and self._cleanup_unused_temp_key(temp_key_path):
                         audit_log.write("定时恢复", f"已清理不再共用的本地临时私钥：{temp_key_path}", target=row["target"])
+                    elif not persisted:
+                        row["resource_status"] = "远端已恢复解锁，但本地配置写盘失败（已保留本地临时私钥，请检查磁盘权限）"
+                        audit_log.write("定时恢复", "远端已恢复解锁，但本地配置写盘失败，已保留本地临时私钥", level="WARN", target=row["target"])
                     changed = True
                 done_event.set()
             elif kind == "verify_failed":
@@ -1077,6 +1080,9 @@ class Monitor(
                 if row is not None:
                     if row.get("exclusive"):
                         row["exclusive"]["state"] = "restore_unverified"
+                        row["exclusive"]["credentials_active"] = False
+                        row["exclusive"].pop("auto_restore_at", None)
+                        row["exclusive"].pop("auto_restore_cleanup_key", None)
                         row["exclusive"]["restore_verify_error"] = err_text
                     row["auto_restore_failed"] = err_text
                     row["resource_status"] = (
@@ -1141,9 +1147,7 @@ class Monitor(
         due_idents = []
         for ident, row in self.targets.items():
             info = row.get("exclusive")
-            if not info or not info.get("auto_restore_at"):
-                continue
-            if info.get("state") == "restore_unverified":
+            if not info or info.get("state") != "locked" or not info.get("auto_restore_at"):
                 continue
             if row.get("exclusive_busy") or row.get("auto_restore_missed") or row.get("auto_restore_failed"):
                 continue
@@ -1285,6 +1289,7 @@ class Monitor(
             text=f"已选 {len(names)} 台（右键操作）" if names else "右键选中行操作"
         )
         has_locked = any(bool(self.targets[ident].get("exclusive")) for ident in selected)
+        has_confirmed_locked = any((self.targets[ident].get("exclusive") or {}).get("state") == "locked" for ident in selected)
         has_unlocked = any(not bool(self.targets[ident].get("exclusive")) for ident in selected)
         can_edit = len(names) == 1 and not bool(self.targets[selected[0]].get("exclusive"))
         for label, enabled in (
@@ -1292,7 +1297,7 @@ class Monitor(
             ("连接与凭据…", len(names) >= 1),
             ("一键独占锁定…", has_unlocked),
             ("一键恢复解锁…", has_locked),
-            ("设置定时恢复…", has_locked),
+            ("设置定时恢复…", has_confirmed_locked),
             ("编辑连接…", can_edit),
             ("管理 / 推送公钥…", has_unlocked),
         ):
@@ -1862,12 +1867,12 @@ class Monitor(
                     and row["due"] <= time.monotonic()):
                 row["due"] = float("inf")
                 row["in_flight"] = True
-                if not row.get("single_retry") and (not row["key"] or row.get("last_checked", "—") == "—"):
+                if not row.get("single_retry") and (not row.get("key") or row.get("last_checked", "—") == "—"):
                     row["display_status"] = "正在连接"
                     if self.table.exists(ident):
                         self.table.set(ident, "连接状态", "正在连接")
                 threading.Thread(target=self.probe, daemon=True, args=(
-                    ident, row["target"], row["password"], row["key"], dict(row), row.get("generation", 0)
+                    ident, row["target"], row["password"], row.get("key"), dict(row), row.get("generation", 0)
                 )).start()
         self._check_scheduled_restores()
         self.root.after(200, self.tick)

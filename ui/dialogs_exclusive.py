@@ -72,9 +72,12 @@ class ExclusiveDialogsMixin:
         if not selected:
             messagebox.showinfo("选择机器", "请先选择一台或多台已独占锁定的机器。")
             return
-        eligible = [ident for ident in selected if self.targets.get(ident) and self.targets[ident].get("exclusive")]
+        eligible = [
+            ident for ident in selected
+            if self.targets.get(ident) and (self.targets[ident].get("exclusive") or {}).get("state") == "locked"
+        ]
         if not eligible:
-            messagebox.showinfo("未处于独占状态", "选中的机器当前均未处于独占锁定状态，无法设置定时恢复。")
+            messagebox.showinfo("未处于已锁定状态", "选中的机器当前均未处于已确认的独占锁定状态（待恢复/未验证状态请先手动恢复解锁）。")
             return
 
         dialog = self.make_dialog("设置定时恢复", 620, 420, min_w=560, min_h=380)
@@ -519,10 +522,6 @@ class ExclusiveDialogsMixin:
                 address = f"{row_snapshot['target'][0]}:{row_snapshot['target'][1]}"
                 try:
                     def stage_hook(record, machine_id=ident):
-                        if auto_restore_at:
-                            record = dict(record)
-                            record["auto_restore_at"] = auto_restore_at
-                            record["auto_restore_cleanup_key"] = True
                         done_event = threading.Event()
                         ack = {"ok": False, "error": None}
                         pending.put(("stage_backup", machine_id, record, done_event, ack))
@@ -965,11 +964,14 @@ class ExclusiveDialogsMixin:
                         row.pop("auto_restore_attempts", None)
                         row.pop("auto_restore_retry_at", None)
                         row["due"] = 0
-                        self.persist()
+                        persisted = bool(self.persist(include_groups=False))
                         self._sync_sleep_prevention()
-                        if delete_temp_keys and self._cleanup_unused_temp_key(temp_key_path):
+                        if persisted and delete_temp_keys and self._cleanup_unused_temp_key(temp_key_path):
                             append_log(f"已清理不再使用的本地临时私钥：{temp_key_path}")
                             audit_log.write("独占恢复", f"已清理不再共用的本地临时私钥：{temp_key_path}", target=row["target"])
+                        elif not persisted:
+                            append_log("⚠ 远端已恢复解锁，但本地配置写盘失败，已保留本地临时私钥以防重启后失联。")
+                            audit_log.write("独占恢复", "远端已恢复解锁，但本地配置写盘失败，已保留本地临时私钥", level="WARN", target=row["target"])
                         self.refresh_overview()
                         self.render()
                     done_event.set()
@@ -978,6 +980,9 @@ class ExclusiveDialogsMixin:
                     row = self.targets.get(ident)
                     if row is not None and row.get("exclusive"):
                         row["exclusive"]["state"] = "restore_unverified"
+                        row["exclusive"]["credentials_active"] = False
+                        row["exclusive"].pop("auto_restore_at", None)
+                        row["exclusive"].pop("auto_restore_cleanup_key", None)
                         row["exclusive"]["restore_verify_error"] = err_text
                         row["auto_restore_failed"] = err_text
                         row["resource_status"] = f"恢复后原密码验登失败（已保留本地备份与临时私钥，请先核实再重试）：{err_text}"
