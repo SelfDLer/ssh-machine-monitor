@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from core import storage
+from ui import floating_widget
 
 
 class FloatingWidgetTests(unittest.TestCase):
@@ -18,6 +19,7 @@ class FloatingWidgetTests(unittest.TestCase):
             storage.save_ui_prefs(
                 {
                     "floating_enabled": True,
+                    "floating_dock": "float",
                     "floating_x": 1240,
                     "floating_y": 680,
                     "floating_alert": False,
@@ -27,16 +29,59 @@ class FloatingWidgetTests(unittest.TestCase):
             )
             loaded = storage.load_ui_prefs(pref_path)
             self.assertTrue(loaded["floating_enabled"])
+            self.assertEqual(loaded["floating_dock"], "float")
             self.assertEqual((loaded["floating_x"], loaded["floating_y"]), (1240, 680))
             self.assertFalse(loaded["floating_alert"])
             self.assertEqual(loaded["floating_scope"], "common")
 
-            # Invalid scope/coords fall back cleanly.
-            pref_path.write_text('{"floating_scope": "bogus", "floating_x": "bad", "floating_y": true}', encoding="utf-8")
+            # Invalid scope/dock/coords fall back cleanly.
+            pref_path.write_text(
+                '{"floating_scope": "bogus", "floating_dock": "side", "floating_x": "bad", "floating_y": true}',
+                encoding="utf-8",
+            )
             sanitized = storage.load_ui_prefs(pref_path)
             self.assertEqual(sanitized["floating_scope"], "current")
+            self.assertEqual(sanitized["floating_dock"], storage.default_ui_prefs()["floating_dock"])
             self.assertIsNone(sanitized["floating_x"])
             self.assertIsNone(sanitized["floating_y"])
+
+    def test_compute_taskbar_dock_rect_geometry_and_auto_hide(self):
+        # Real Windows 11 2560x1440 taskbar layout: vertically centered & 10px left of TrayNotifyWnd.
+        slot = floating_widget.compute_taskbar_dock_rect(
+            tray_rect=(0, 1392, 2560, 1440),
+            notify_rect=(2315, 1392, 2560, 1440),
+            rebar_rect=(926, 1392, 1370, 1440),
+            screen_w=2560,
+            screen_h=1440,
+            width=140,
+            height=34,
+        )
+        self.assertEqual(slot, (2165, 1399, 1392, 1440))
+
+        # Auto-hidden taskbar slid off bottom edge returns None.
+        hidden = floating_widget.compute_taskbar_dock_rect(
+            tray_rect=(0, 1438, 2560, 1486),
+            notify_rect=(2315, 1438, 2560, 1486),
+            rebar_rect=(926, 1438, 1370, 1486),
+            screen_w=2560,
+            screen_h=1440,
+            width=140,
+            height=34,
+        )
+        self.assertIsNone(hidden)
+
+        # Narrow screen avoids overlapping ReBarWindow32 app icons.
+        tight = floating_widget.compute_taskbar_dock_rect(
+            tray_rect=(0, 720, 1280, 768),
+            notify_rect=(1050, 720, 1280, 768),
+            rebar_rect=(200, 720, 920, 768),
+            screen_w=1280,
+            screen_h=768,
+            width=140,
+            height=34,
+        )
+        self.assertIsNotNone(tight)
+        self.assertGreaterEqual(tight[0], 900)
 
     def test_floating_capsule_lifecycle_live_updates_pulse_and_scope(self):
         module = runpy.run_path("monitor.pyw")

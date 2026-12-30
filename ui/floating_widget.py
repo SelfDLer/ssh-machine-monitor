@@ -1,4 +1,5 @@
 import base64
+import ctypes
 import math
 import struct
 import tkinter as tk
@@ -9,9 +10,22 @@ import zlib
 from core import audit_log, storage
 from core.platform_utils import IS_MACOS, IS_WINDOWS, UI_FONT
 
+if IS_WINDOWS:
+    from ctypes import wintypes
+
 _TRANSPARENT_KEY = "#010203"
 _PILL_HEIGHT = 34
 _PILL_PNG_CACHE = {}
+_SHELL_IGNORE_CLASSES = {
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "Progman",
+    "WorkerW",
+    "TaskListThumbnailWnd",
+    "NotifyIconOverflowWindow",
+    "TopLevelWindowForOverflowXamlIsland",
+    "Xaml_WindowedPopupClass",
+}
 
 _THEMES = {
     "idle": {
@@ -152,6 +166,98 @@ def _pill_png_b64(width, height, theme_key, key_outside=False):
     return encoded
 
 
+def compute_taskbar_dock_rect(tray_rect, notify_rect, rebar_rect, screen_w, screen_h, width, height):
+    """Compute (x, y, tray_top, tray_bottom) right beside TrayNotifyWnd, or None if unusable/hidden."""
+    if not tray_rect or len(tray_rect) != 4:
+        return None
+    tl, tt, tr, tb = [int(v) for v in tray_rect]
+    tray_w = tr - tl
+    tray_h = tb - tt
+    if tray_w < width + 40 or tray_h < 24 or tray_h > 120:
+        return None
+    # Detect auto-hidden bottom or top taskbar slid off-screen.
+    if tt >= screen_h - 4 or tb <= 4:
+        return None
+    y = tt + max(0, (tray_h - height) // 2)
+    nl = nr = 0
+    if notify_rect and len(notify_rect) == 4:
+        nl, _nt, nr, _nb = [int(v) for v in notify_rect]
+    if nl > tl and nr <= tr + 16:
+        x = nl - width - 10
+    else:
+        x = tr - width - 200
+    if rebar_rect and len(rebar_rect) == 4:
+        rl, _rt, rr, _rb = [int(v) for v in rebar_rect]
+        if rr > rl and (nl <= tl or rr < nl) and x < rr + 8:
+            x = min((nl - width - 4) if nl > tl else (tr - width - 8), rr + 8)
+    x = max(tl + 8, min(x, tr - width - 8))
+    return (int(x), int(y), int(tt), int(tb))
+
+
+def _query_win_taskbar_slot(screen_w, screen_h, width, height, own_hwnds=()):
+    """Query live Win32 Shell_TrayWnd / TrayNotifyWnd geometry and fullscreen foreground state."""
+    if not IS_WINDOWS:
+        return None, False
+    try:
+        user32 = ctypes.windll.user32
+        tray = user32.FindWindowW("Shell_TrayWnd", None)
+        if not tray or not user32.IsWindowVisible(tray):
+            return None, False
+        rc_tray = wintypes.RECT()
+        if not user32.GetWindowRect(tray, ctypes.byref(rc_tray)):
+            return None, False
+        tray_rect = (rc_tray.left, rc_tray.top, rc_tray.right, rc_tray.bottom)
+
+        notify_rect = None
+        notify = user32.FindWindowExW(tray, None, "TrayNotifyWnd", None)
+        if notify:
+            rc_notify = wintypes.RECT()
+            if user32.GetWindowRect(notify, ctypes.byref(rc_notify)):
+                notify_rect = (rc_notify.left, rc_notify.top, rc_notify.right, rc_notify.bottom)
+
+        rebar_rect = None
+        rebar = user32.FindWindowExW(tray, None, "ReBarWindow32", None)
+        if rebar:
+            rc_rebar = wintypes.RECT()
+            if user32.GetWindowRect(rebar, ctypes.byref(rc_rebar)):
+                rebar_rect = (rc_rebar.left, rc_rebar.top, rc_rebar.right, rc_rebar.bottom)
+
+        # Check whether another non-shell foreground window is covering the entire primary screen.
+        fullscreen = False
+        fg = user32.GetForegroundWindow()
+        if fg and fg != tray and fg not in own_hwnds:
+            buf = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(fg, buf, 128)
+            if buf.value not in _SHELL_IGNORE_CLASSES:
+                rc_fg = wintypes.RECT()
+                if user32.GetWindowRect(fg, ctypes.byref(rc_fg)):
+                    if (
+                        rc_fg.left <= 2
+                        and rc_fg.top <= 2
+                        and rc_fg.right >= screen_w - 2
+                        and rc_fg.bottom >= screen_h - 2
+                    ):
+                        fullscreen = True
+
+        slot = compute_taskbar_dock_rect(tray_rect, notify_rect, rebar_rect, screen_w, screen_h, width, height)
+        return slot, fullscreen
+    except Exception:
+        return None, False
+
+
+def _win_topmost_noactivate(widget, x, y, w, h):
+    if not IS_WINDOWS or widget is None:
+        return
+    try:
+        user32 = ctypes.windll.user32
+        wid = widget.winfo_id()
+        hwnd = user32.GetAncestor(wid, 2) or wid  # GA_ROOT = 2
+        # HWND_TOPMOST = -1; SWP_NOACTIVATE (0x0010) | SWP_NOOWNERZORDER (0x0200)
+        user32.SetWindowPos(hwnd, -1, int(x), int(y), int(w), int(h), 0x0010 | 0x0200)
+    except Exception:
+        pass
+
+
 class FloatingWidgetMixin:
     def _init_floating_state(self):
         self._floating_win = None
@@ -163,15 +269,43 @@ class FloatingWidgetMixin:
         self._floating_hover_after_id = None
         self._floating_leave_after_id = None
         self._floating_pulse_after_id = None
+        self._floating_dock_after_id = None
         self._floating_pulse_remaining = 0
         self._floating_pulse_phase = False
         self._floating_prev_idle = None
         self._floating_drag = None
         self._floating_last_snapshot = None
+        self._floating_taskbar_slot = None
+        self._floating_hidden_by_fullscreen = False
         if audit_log._is_test_process():
             self._ui_prefs = storage.default_ui_prefs()
         else:
             self._ui_prefs = storage.load_ui_prefs()
+
+    def _is_taskbar_dock_mode(self):
+        return IS_WINDOWS and self._ui_prefs.get("floating_dock") == "taskbar"
+
+    def _floating_idle_alpha(self):
+        return 0.98 if self._is_taskbar_dock_mode() else 0.86
+
+    def _own_window_hwnds(self):
+        if not IS_WINDOWS:
+            return ()
+        hwnds = []
+        user32 = ctypes.windll.user32
+        for widget in (self.root, self._floating_win, self._floating_popup):
+            if widget is None:
+                continue
+            try:
+                if widget.winfo_exists():
+                    wid = widget.winfo_id()
+                    hwnds.append(wid)
+                    anc = user32.GetAncestor(wid, 2)
+                    if anc:
+                        hwnds.append(anc)
+            except Exception:
+                pass
+        return tuple(hwnds)
 
     def _persist_ui_prefs(self):
         if audit_log._is_test_process():
@@ -239,7 +373,7 @@ class FloatingWidgetMixin:
         except tk.TclError:
             pass
         try:
-            win.attributes("-alpha", 0.86)
+            win.attributes("-alpha", self._floating_idle_alpha())
         except tk.TclError:
             pass
 
@@ -295,27 +429,35 @@ class FloatingWidgetMixin:
                 widget.bind("<Control-Button-1>", self._on_floating_context_menu)
 
         self._floating_prev_idle = None
+        self._floating_hidden_by_fullscreen = False
         self._update_floating_widget(trigger_pulse=False)
 
-        fx = self._ui_prefs.get("floating_x")
-        fy = self._ui_prefs.get("floating_y")
-        if fx is None or fy is None:
-            fx, fy = self._default_floating_position(self._floating_width)
-        else:
-            fx, fy = self._clamp_floating_position(fx, fy, self._floating_width)
-        win.geometry(f"{self._floating_width}x{_PILL_HEIGHT}+{fx}+{fy}")
-        win.deiconify()
-        try:
-            win.lift()
-        except tk.TclError:
-            pass
+        placed_in_taskbar = False
+        if self._is_taskbar_dock_mode():
+            placed_in_taskbar = self._apply_taskbar_dock_position(show=True)
+
+        if not placed_in_taskbar:
+            fx = self._ui_prefs.get("floating_x")
+            fy = self._ui_prefs.get("floating_y")
+            if fx is None or fy is None:
+                fx, fy = self._default_floating_position(self._floating_width)
+            else:
+                fx, fy = self._clamp_floating_position(fx, fy, self._floating_width)
+            win.geometry(f"{self._floating_width}x{_PILL_HEIGHT}+{fx}+{fy}")
+            win.deiconify()
+            try:
+                win.lift()
+            except tk.TclError:
+                pass
+            self._ui_prefs["floating_x"] = fx
+            self._ui_prefs["floating_y"] = fy
 
         self._ui_prefs["floating_enabled"] = True
-        self._ui_prefs["floating_x"] = fx
-        self._ui_prefs["floating_y"] = fy
         if persist:
             self._persist_ui_prefs()
         self._sync_floating_toggle_button()
+        if self._is_taskbar_dock_mode():
+            self._schedule_taskbar_dock_sync()
         return win
 
     def close_floating_widget(self, restore_main=True, persist=True):
@@ -340,7 +482,12 @@ class FloatingWidgetMixin:
         self._sync_floating_toggle_button()
 
     def _cancel_floating_timers(self):
-        for attr in ("_floating_hover_after_id", "_floating_leave_after_id", "_floating_pulse_after_id"):
+        for attr in (
+            "_floating_hover_after_id",
+            "_floating_leave_after_id",
+            "_floating_pulse_after_id",
+            "_floating_dock_after_id",
+        ):
             after_id = getattr(self, attr, None)
             if after_id:
                 try:
@@ -350,6 +497,95 @@ class FloatingWidgetMixin:
                 setattr(self, attr, None)
         self._floating_pulse_remaining = 0
         self._floating_pulse_phase = False
+
+    def _apply_taskbar_dock_position(self, show=False):
+        if not self.is_floating_open() or not self._is_taskbar_dock_mode():
+            return False
+        win = self._floating_win
+        screen_w = max(self.root.winfo_screenwidth(), 800)
+        screen_h = max(self.root.winfo_screenheight(), 600)
+        slot, fullscreen = _query_win_taskbar_slot(
+            screen_w,
+            screen_h,
+            self._floating_width,
+            _PILL_HEIGHT,
+            own_hwnds=self._own_window_hwnds(),
+        )
+        self._floating_taskbar_slot = slot
+        if fullscreen or slot is None:
+            if not self._floating_hidden_by_fullscreen and not show:
+                self._floating_hidden_by_fullscreen = True
+                self._hide_floating_popup()
+                try:
+                    win.withdraw()
+                except tk.TclError:
+                    pass
+            return False
+
+        x, y, _tray_top, _tray_bottom = slot
+        try:
+            win.geometry(f"{self._floating_width}x{_PILL_HEIGHT}+{x}+{y}")
+            if show or self._floating_hidden_by_fullscreen or win.state() == "withdrawn":
+                win.deiconify()
+                self._floating_hidden_by_fullscreen = False
+            _win_topmost_noactivate(win, x, y, self._floating_width, _PILL_HEIGHT)
+            if self._floating_popup is not None and self._floating_popup.winfo_exists() and self._floating_popup.state() != "withdrawn":
+                self._floating_popup.lift()
+        except tk.TclError:
+            return False
+        return True
+
+    def _schedule_taskbar_dock_sync(self):
+        if self._floating_dock_after_id:
+            try:
+                self.root.after_cancel(self._floating_dock_after_id)
+            except tk.TclError:
+                pass
+            self._floating_dock_after_id = None
+        if self.is_floating_open() and self._is_taskbar_dock_mode():
+            self._floating_dock_after_id = self.root.after(900, self._on_taskbar_dock_tick)
+
+    def _on_taskbar_dock_tick(self):
+        self._floating_dock_after_id = None
+        if not self.is_floating_open() or not self._is_taskbar_dock_mode():
+            return
+        self._apply_taskbar_dock_position(show=False)
+        self._schedule_taskbar_dock_sync()
+
+    def _set_floating_dock_mode(self, mode):
+        target = "taskbar" if (mode == "taskbar" and IS_WINDOWS) else "float"
+        self._ui_prefs["floating_dock"] = target
+        self._persist_ui_prefs()
+        if not self.is_floating_open():
+            return
+        self._hide_floating_popup()
+        try:
+            self._floating_win.attributes("-alpha", self._floating_idle_alpha())
+        except tk.TclError:
+            pass
+        if target == "taskbar":
+            self._apply_taskbar_dock_position(show=True)
+            self._schedule_taskbar_dock_sync()
+        else:
+            if self._floating_dock_after_id:
+                try:
+                    self.root.after_cancel(self._floating_dock_after_id)
+                except tk.TclError:
+                    pass
+                self._floating_dock_after_id = None
+            self._floating_hidden_by_fullscreen = False
+            fx = self._ui_prefs.get("floating_x")
+            fy = self._ui_prefs.get("floating_y")
+            if fx is None or fy is None:
+                fx, fy = self._default_floating_position(self._floating_width)
+            else:
+                fx, fy = self._clamp_floating_position(fx, fy, self._floating_width)
+            try:
+                self._floating_win.geometry(f"{self._floating_width}x{_PILL_HEIGHT}+{fx}+{fy}")
+                self._floating_win.deiconify()
+                self._floating_win.lift()
+            except tk.TclError:
+                pass
 
     def _show_main_window(self):
         try:
@@ -510,15 +746,18 @@ class FloatingWidgetMixin:
             old_w = self._floating_width
             self._floating_width = width
             try:
-                cur_x = win.winfo_x()
-                cur_y = win.winfo_y()
-                screen_w = max(self.root.winfo_screenwidth(), 800)
-                # Keep right edge anchored when docked on the right half of screen.
-                if cur_x + old_w // 2 > screen_w // 2:
-                    cur_x = cur_x + old_w - width
-                cur_x, cur_y = self._clamp_floating_position(cur_x, cur_y, width)
-                win.geometry(f"{width}x{_PILL_HEIGHT}+{cur_x}+{cur_y}")
                 canvas.configure(width=width, height=_PILL_HEIGHT)
+                if self._is_taskbar_dock_mode() and self._apply_taskbar_dock_position(show=False):
+                    pass
+                else:
+                    cur_x = win.winfo_x()
+                    cur_y = win.winfo_y()
+                    screen_w = max(self.root.winfo_screenwidth(), 800)
+                    # Keep right edge anchored when docked on the right half of screen.
+                    if cur_x + old_w // 2 > screen_w // 2:
+                        cur_x = cur_x + old_w - width
+                    cur_x, cur_y = self._clamp_floating_position(cur_x, cur_y, width)
+                    win.geometry(f"{width}x{_PILL_HEIGHT}+{cur_x}+{cur_y}")
             except tk.TclError:
                 pass
 
@@ -621,7 +860,7 @@ class FloatingWidgetMixin:
         self._hide_floating_popup()
         if self.is_floating_open():
             try:
-                self._floating_win.attributes("-alpha", 0.86)
+                self._floating_win.attributes("-alpha", self._floating_idle_alpha())
             except tk.TclError:
                 pass
 
@@ -657,8 +896,9 @@ class FloatingWidgetMixin:
         screen_h = max(self.root.winfo_screenheight(), 600)
 
         px = max(8, min(wx + ww - pw, screen_w - pw - 8))
-        if wy - ph - 8 >= 8:
-            py = wy - ph - 8
+        anchor_top = self._floating_taskbar_slot[2] if (self._is_taskbar_dock_mode() and self._floating_taskbar_slot) else wy
+        if anchor_top - ph - 8 >= 8:
+            py = anchor_top - ph - 8
         else:
             py = min(screen_h - ph - 40, wy + _PILL_HEIGHT + 8)
         popup.geometry(f"{pw}x{ph}+{px}+{py}")
@@ -735,8 +975,13 @@ class FloatingWidgetMixin:
 
         footer = tk.Frame(body, bg="#f8fafc", padx=10, pady=4)
         footer.pack(fill="x")
+        footer_hint = (
+            "单击呼出/收起主窗  ·  右键切换悬浮模式或设置"
+            if self._is_taskbar_dock_mode()
+            else "单击呼出/收起主窗  ·  左键拖动  ·  右键停靠任务栏或设置"
+        )
         tk.Label(
-            footer, text="单击胶囊呼出/收起主窗  ·  左键拖动  ·  右键设置",
+            footer, text=footer_hint,
             bg="#f8fafc", fg="#64748b", font=(UI_FONT, 8), anchor="w",
         ).pack(side="left")
 
@@ -835,7 +1080,7 @@ class FloatingWidgetMixin:
 
     def _on_floating_b1_motion(self, event):
         drag = self._floating_drag
-        if not drag or not self.is_floating_open():
+        if not drag or not self.is_floating_open() or self._is_taskbar_dock_mode():
             return
         dx = event.x_root - drag["start_rx"]
         dy = event.y_root - drag["start_ry"]
@@ -854,7 +1099,7 @@ class FloatingWidgetMixin:
         self._floating_drag = None
         if not drag or not self.is_floating_open():
             return
-        if not drag["moved"]:
+        if self._is_taskbar_dock_mode() or not drag["moved"]:
             self._toggle_main_window_visibility()
             return
         try:
@@ -911,6 +1156,19 @@ class FloatingWidgetMixin:
             menu.add_command(label="收起主窗口到任务栏", command=self._toggle_main_window_visibility)
             menu.add_command(label="隐藏主窗口（仅留悬浮窗）", command=self._hide_main_to_floating)
         menu.add_separator()
+        if IS_WINDOWS:
+            dock_mode = self._ui_prefs.get("floating_dock", "taskbar")
+            tb_mark = "● " if dock_mode == "taskbar" else "   "
+            fl_mark = "● " if dock_mode == "float" else "   "
+            menu.add_command(
+                label=f"{tb_mark}停靠任务栏（托盘左侧）",
+                command=lambda: self._set_floating_dock_mode("taskbar"),
+            )
+            menu.add_command(
+                label=f"{fl_mark}桌面自由悬浮",
+                command=lambda: self._set_floating_dock_mode("float"),
+            )
+            menu.add_separator()
         scope = self._ui_prefs.get("floating_scope", "current")
         cur_mark = "● " if scope == "current" else "   "
         com_mark = "● " if scope == "common" else "   "
@@ -925,7 +1183,8 @@ class FloatingWidgetMixin:
         menu.add_separator()
         alert_mark = "✓ " if self._ui_prefs.get("floating_alert", True) else "   "
         menu.add_command(label=f"{alert_mark}出现空闲机器时闪烁提醒", command=self._toggle_floating_alert)
-        menu.add_command(label="重置停靠位置（右下角）", command=self._reset_floating_position)
+        if not self._is_taskbar_dock_mode():
+            menu.add_command(label="重置停靠位置（右下角）", command=self._reset_floating_position)
         menu.add_separator()
         menu.add_command(label="关闭悬浮窗", command=lambda: self.close_floating_widget(restore_main=True, persist=True))
         menu.add_command(label="退出监控程序", command=self.on_close)
