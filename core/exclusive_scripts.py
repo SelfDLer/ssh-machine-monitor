@@ -402,10 +402,23 @@ ak2_path = os.path.join(ssh_dir, "authorized_keys2")
 ak_existed, ak_mode, ak_data, ak_sha = read_key_file(ak_path)
 ak2_existed, ak2_mode, ak2_data, ak2_sha = read_key_file(ak2_path)
 
+backup_root_existed = os.path.exists(backup_root)
+user_dir_existed = os.path.exists(user_backup_dir)
+if user_dir_existed:
+    if not os.path.isdir(user_backup_dir):
+        sys.stderr.write(f"远端备份路径不是目录: {user_backup_dir}\n")
+        sys.exit(8)
+    if os.listdir(user_backup_dir):
+        sys.stderr.write(
+            f"远端备份子目录已存在且非空（{user_backup_dir}），为避免影响已有文件或权限，请更换专用备份目录\n"
+        )
+        sys.exit(8)
 os.makedirs(backup_root, mode=0o700, exist_ok=True)
-os.chmod(backup_root, 0o700)
+if not backup_root_existed:
+    os.chmod(backup_root, 0o700)
 os.makedirs(user_backup_dir, mode=0o700, exist_ok=True)
-os.chmod(user_backup_dir, 0o700)
+if not user_dir_existed:
+    os.chmod(user_backup_dir, 0o700)
 
 def write_atomic(path, raw_bytes, mode):
     tmp = f"{path}.tmp.{os.getpid()}"
@@ -499,6 +512,46 @@ print(json.dumps(result, ensure_ascii=False))
     return "python3 -c " + shlex.quote(script)
 
 
+def build_cleanup_staged_backup_command(target_user, backup_dir):
+    script = r"""
+import json, os, sys
+
+target_user = TARGET_USER
+backup_root = BACKUP_DIR
+
+if os.geteuid() != 0:
+    sys.exit(2)
+
+user_backup_dir = os.path.join(backup_root, target_user)
+meta_path = os.path.join(user_backup_dir, "backup_meta.json")
+if not os.path.exists(meta_path):
+    print(json.dumps({"cleaned": False, "reason": "missing"}))
+    sys.exit(0)
+
+meta = json.loads(open(meta_path, "r", encoding="utf-8").read())
+if meta.get("state") != "staged":
+    print(json.dumps({"cleaned": False, "reason": "not_staged"}))
+    sys.exit(0)
+
+for name in ("authorized_keys.bak", "authorized_keys2.bak", "backup_meta.json", "restore.sh"):
+    candidate = os.path.join(user_backup_dir, name)
+    if os.path.exists(candidate):
+        os.unlink(candidate)
+removed_dir = False
+try:
+    os.rmdir(user_backup_dir)
+    removed_dir = True
+except OSError:
+    pass
+try:
+    os.rmdir(backup_root)
+except OSError:
+    pass
+print(json.dumps({"cleaned": True, "removed_dir": removed_dir}))
+""".replace("TARGET_USER", repr(target_user)).replace("BACKUP_DIR", repr(backup_dir))
+    return "python3 -c " + shlex.quote(script)
+
+
 def build_apply_lock_command(target_user, backup_dir, kick_others=True, keep_same_ip=False):
     script = r"""
 import json, os, pwd, re, shutil, signal, subprocess, sys, time
@@ -523,6 +576,8 @@ if not os.path.exists(meta_path):
     sys.stderr.write("未找到远端备份元数据，已中止以防丢失原始配置\n")
     sys.exit(3)
 
+meta = json.loads(open(meta_path, "r", encoding="utf-8").read())
+
 ssh_dir = os.path.join(pw.pw_dir, ".ssh")
 os.makedirs(ssh_dir, mode=0o700, exist_ok=True)
 os.chmod(ssh_dir, 0o700)
@@ -530,6 +585,43 @@ os.chown(ssh_dir, pw.pw_uid, pw.pw_gid)
 
 ak_path = os.path.join(ssh_dir, "authorized_keys")
 ak2_path = os.path.join(ssh_dir, "authorized_keys2")
+
+
+def restore_file_from_backup(dest_path, bak_name, existed, mode):
+    if existed:
+        bak_path = os.path.join(user_backup_dir, bak_name)
+        raw_bytes = open(bak_path, "rb").read()
+        tmp_path = f"{dest_path}.rb.{os.getpid()}"
+        fd_rb = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        try:
+            with os.fdopen(fd_rb, "wb") as stream:
+                stream.write(raw_bytes)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.chmod(tmp_path, mode)
+            os.chown(tmp_path, pw.pw_uid, pw.pw_gid)
+            os.replace(tmp_path, dest_path)
+        finally:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+    elif os.path.exists(dest_path):
+        os.unlink(dest_path)
+
+
+def rollback_key_files():
+    restore_file_from_backup(
+        ak_path,
+        "authorized_keys.bak",
+        bool(meta.get("auth_keys_existed")),
+        int(meta.get("auth_keys_mode", 0o600)) or 0o600,
+    )
+    restore_file_from_backup(
+        ak2_path,
+        "authorized_keys2.bak",
+        bool(meta.get("auth_keys2_existed")),
+        int(meta.get("auth_keys2_mode", 0o600)) or 0o600,
+    )
+
 
 tmp_ak = os.path.join(ssh_dir, f".authorized_keys.tmp.{os.getpid()}")
 fd = os.open(tmp_ak, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -546,20 +638,35 @@ finally:
         os.unlink(tmp_ak)
 
 removed_ak2 = False
-if os.path.exists(ak2_path):
-    os.unlink(ak2_path)
-    removed_ak2 = True
+try:
+    if os.path.exists(ak2_path):
+        os.unlink(ak2_path)
+        removed_ak2 = True
 
-chpasswd_bin = shutil.which("chpasswd") or "/usr/sbin/chpasswd"
-proc = subprocess.run(
-    [chpasswd_bin],
-    input=f"{target_user}:{temp_password}\n".encode("utf-8"),
-    stdout=subprocess.PIPE,
-    stderr=subprocess.PIPE,
-)
+    chpasswd_bin = shutil.which("chpasswd") or "/usr/sbin/chpasswd"
+    proc = subprocess.run(
+        [chpasswd_bin],
+        input=f"{target_user}:{temp_password}\n".encode("utf-8"),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+except Exception as exc:
+    try:
+        rollback_key_files()
+        rb_note = "已自动回滚原始公钥文件"
+    except Exception as rb_exc:
+        rb_note = f"回滚原始公钥失败: {rb_exc}"
+    sys.stderr.write(f"替换密钥或更改密码异常（{rb_note}）: {exc}\n")
+    sys.exit(4)
+
 if proc.returncode != 0:
     err = proc.stderr.decode("utf-8", errors="replace").strip()
-    sys.stderr.write(f"更改密码失败: {err}\n")
+    try:
+        rollback_key_files()
+        rb_note = "已自动回滚原始公钥文件"
+    except Exception as rb_exc:
+        rb_note = f"回滚原始公钥失败: {rb_exc}"
+    sys.stderr.write(f"更改密码失败（{rb_note}）: {err}\n")
     sys.exit(4)
 
 faillock_bin = shutil.which("faillock") or ("/usr/sbin/faillock" if os.path.exists("/usr/sbin/faillock") else None)
@@ -576,7 +683,6 @@ if faillock_bin and os.access(faillock_bin, os.X_OK):
     except Exception:
         pass
 
-meta = json.loads(open(meta_path, "r", encoding="utf-8").read())
 meta["state"] = "locked"
 tmp_meta = f"{meta_path}.tmp.{os.getpid()}"
 fd = os.open(tmp_meta, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -925,12 +1031,15 @@ for pid, cmdline in candidates.items():
         continue
     targets[pid] = (cmdline, starttime_map.get(pid))
 
+failed_kicks = []
 for pid, (cmdline, _) in targets.items():
     try:
         os.kill(pid, signal.SIGTERM)
         kicked.append({"pid": pid, "cmdline": cmdline, "signal": "SIGTERM"})
-    except (ProcessLookupError, PermissionError):
+    except ProcessLookupError:
         pass
+    except OSError as exc:
+        failed_kicks.append({"pid": pid, "cmdline": cmdline, "error": str(exc)})
 
 if targets:
     deadline = time.monotonic() + 0.8
@@ -951,13 +1060,16 @@ if targets:
                     if item["pid"] == pid:
                         item["signal"] = "SIGKILL"
                         break
-            except OSError:
+            except ProcessLookupError:
                 pass
+            except OSError as exc:
+                failed_kicks.append({"pid": pid, "cmdline": cmdline, "error": str(exc)})
 
 print(json.dumps({
-    "ok": True,
+    "ok": not failed_kicks,
     "kicked": kicked,
     "kept_same_ip": kept_same_ip,
+    "failed_kicks": failed_kicks,
 }, ensure_ascii=False))
 """.replace("KEEP_SAME_IP", repr(bool(keep_same_ip)))
     return "python3 -c " + shlex.quote(script)

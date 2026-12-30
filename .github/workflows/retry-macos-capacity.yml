@@ -28,16 +28,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          JOBS_JSON="$(gh api "/repos/${REPO}/actions/runs/${RUN_ID}/attempts/${ATTEMPT}/jobs")"
-          SHOULD_RETRY="$(python3 - <<'PY' "${JOBS_JSON}"
+          RUN_PATH="/repos/${REPO}/actions/runs/${RUN_ID}"
+          gh api "${RUN_PATH}/attempts/${ATTEMPT}/jobs" > "$RUNNER_TEMP/jobs.json"
+          SHOULD_RETRY="$(python3 - "$RUNNER_TEMP/jobs.json" <<'PY'
           import json, sys
-          data = json.loads(sys.argv[1])
+          with open(sys.argv[1], encoding="utf-8") as stream:
+              data = json.load(stream)
           jobs = data.get("jobs") or []
           mac_job = next((j for j in jobs if j.get("name") == "build-macos-arm64"), None)
           if not mac_job:
               print("no:build-macos-arm64 job not found")
               sys.exit(0)
-          if mac_job.get("conclusion") != "failure":
+          # GitHub marks unacquired hosted-runner jobs as "cancelled" (sometimes "failure" / "timed_out")
+          # while setting the overall workflow_run conclusion to "failure".
+          if mac_job.get("conclusion") not in ("failure", "cancelled", "timed_out"):
               print(f"no:build-macos-arm64 conclusion is {mac_job.get('conclusion')}")
               sys.exit(0)
           other_failed = [
@@ -54,15 +58,27 @@ jobs:
               if s.get("conclusion") is not None or s.get("status") in ("in_progress", "completed")
           ]
           runner_id = mac_job.get("runner_id")
-          if executed_steps or runner_id not in (0, None):
+          if executed_steps or runner_id not in (0, None) or mac_job.get("runner_name"):
               print(f"no:runner was acquired (runner_id={runner_id}, executed_steps={len(executed_steps)})")
               sys.exit(0)
-          print("yes:runner acquisition capacity failure confirmed")
+          job_id = mac_job.get("id")
+          if not job_id:
+              print("no:missing build-macos-arm64 job id")
+              sys.exit(0)
+          print(f"yes:{job_id}")
           PY
           )"
           echo "Decision: ${SHOULD_RETRY}"
           if [[ "${SHOULD_RETRY}" == yes:* ]]; then
-            echo "Waiting 120s before re-queuing failed macOS job (attempt ${ATTEMPT} -> $((ATTEMPT + 1)))..."
+            MAC_JOB_ID="${SHOULD_RETRY#yes:}"
+            echo "Waiting 120s before re-queuing build-macos-arm64 job ${MAC_JOB_ID} (attempt ${ATTEMPT} -> $((ATTEMPT + 1)))..."
             sleep 120
-            gh run rerun "${RUN_ID}" --repo "${REPO}" --failed
+            # A manual rerun may have started during the wait. Never rerun the entire
+            # workflow: the Windows job and its release assets must be left alone.
+            CURRENT="$(gh api "${RUN_PATH}" --jq '[.run_attempt, .status, .conclusion] | @tsv')"
+            if [[ "$CURRENT" != "$ATTEMPT"$'\tcompleted\tfailure' ]]; then
+              echo "Skipping stale attempt ${ATTEMPT}."
+              exit 0
+            fi
+            gh api --method POST "/repos/${REPO}/actions/jobs/${MAC_JOB_ID}/rerun"
           fi

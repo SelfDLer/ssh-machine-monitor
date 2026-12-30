@@ -72,9 +72,12 @@ class ExclusiveDialogsMixin:
         if not selected:
             messagebox.showinfo("选择机器", "请先选择一台或多台已独占锁定的机器。")
             return
-        eligible = [ident for ident in selected if self.targets.get(ident) and self.targets[ident].get("exclusive")]
+        eligible = [
+            ident for ident in selected
+            if self.targets.get(ident) and (self.targets[ident].get("exclusive") or {}).get("state") == "locked"
+        ]
         if not eligible:
-            messagebox.showinfo("未处于独占状态", "选中的机器当前均未处于独占锁定状态，无法设置定时恢复。")
+            messagebox.showinfo("未处于已锁定状态", "选中的机器当前均未处于已确认的独占锁定状态（待恢复/未验证状态请先手动恢复解锁）。")
             return
 
         dialog = self.make_dialog("设置定时恢复", 620, 420, min_w=560, min_h=380)
@@ -161,9 +164,11 @@ class ExclusiveDialogsMixin:
                 return
             cleanup_flag = bool(cleanup_var.get())
             formatted_at = exclusive.format_restore_time_full(iso_target)
+            saved_count = 0
+            skipped_count = 0
             for ident in eligible:
                 row = self.targets.get(ident)
-                if row and row.get("exclusive"):
+                if row and (row.get("exclusive") or {}).get("state") == "locked":
                     row["exclusive"]["auto_restore_at"] = iso_target
                     row["exclusive"]["auto_restore_cleanup_key"] = cleanup_flag
                     row.pop("auto_restore_missed", None)
@@ -171,11 +176,28 @@ class ExclusiveDialogsMixin:
                     row.pop("auto_restore_attempts", None)
                     row.pop("auto_restore_retry_at", None)
                     audit_log.write("定时恢复", f"已设置定时自动恢复：{formatted_at}", target=row["target"])
+                    saved_count += 1
+                else:
+                    skipped_count += 1
+            if not saved_count:
+                messagebox.showwarning(
+                    "状态已变更",
+                    "目标机器当前已不再处于已确认的独占锁定状态，未写入定时恢复计划。",
+                    parent=dialog,
+                )
+                dialog.destroy()
+                return
             self._last_schedule_notice = ""
             self.persist()
             self._sync_sleep_prevention()
             self.refresh_overview()
             self.render()
+            if skipped_count:
+                messagebox.showinfo(
+                    "部分机器已跳过",
+                    f"已为 {saved_count} 台已锁定机器保存定时恢复；另有 {skipped_count} 台因状态已变更而跳过。",
+                    parent=dialog,
+                )
             dialog.destroy()
 
         ttk.Button(
@@ -514,14 +536,18 @@ class ExclusiveDialogsMixin:
         def worker(jobs, temp_password, public_keys, backup_dir, kick_others, keep_same_ip, selected_mode, saved_key_path, auto_restore_at):
             job_idents = [ident for ident, _ in jobs]
             succeeded_targets = []
+            kick_warn_count = 0
             for ident, row_snapshot in jobs:
                 address = f"{row_snapshot['target'][0]}:{row_snapshot['target'][1]}"
                 try:
                     def stage_hook(record, machine_id=ident):
                         done_event = threading.Event()
-                        pending.put(("stage_backup", machine_id, record, done_event))
+                        ack = {"ok": False, "error": None}
+                        pending.put(("stage_backup", machine_id, record, done_event, ack))
                         if not done_event.wait(timeout=15):
                             raise RuntimeError("本地保存加密备份超时，已中止远程变更")
+                        if not ack["ok"]:
+                            raise RuntimeError(f"本地保存加密备份失败，已中止远程变更：{ack['error'] or '未知错误'}")
 
                     def rollback_hook(machine_id=ident):
                         done_event = threading.Event()
@@ -538,7 +564,11 @@ class ExclusiveDialogsMixin:
                             keep_same_ip=keep_same_ip,
                             key_mode=selected_mode,
                             temp_key_path=saved_key_path,
-                            on_output=lambda msg, host=address: pending.put(("log", f"{host}  {msg}", None)),
+                            on_output=lambda msg, host=address: pending.put((
+                                "log",
+                                f"{host}  {msg}",
+                                "warn" if ("警告：" in msg or "踢出其他 SSH 连接失败" in msg or "部分 SSH 会话未能终止" in msg) else None,
+                            )),
                             on_backup_ready=stage_hook,
                             on_rollback=rollback_hook,
                             transport=live_transport,
@@ -547,16 +577,43 @@ class ExclusiveDialogsMixin:
                         outcome["backup"]["auto_restore_at"] = auto_restore_at
                         outcome["backup"]["auto_restore_cleanup_key"] = True
                     done_event = threading.Event()
-                    pending.put(("locked", ident, temp_password, outcome["backup"], done_event))
+                    lock_ack = {"persisted": False}
+                    pending.put(("locked", ident, temp_password, outcome["backup"], done_event, lock_ack))
                     done_event.wait(timeout=15)
                     effective_key = outcome["backup"].get("temp_key_path") or outcome["backup"].get("auth_key_path")
                     succeeded_targets.append((row_snapshot["target"], effective_key))
                     sched_note = f"，定时恢复 {exclusive.format_restore_time_full(auto_restore_at)}" if auto_restore_at else ""
-                    audit_log.write(
-                        "独占锁定",
-                        f"锁定成功（踢掉 {len(outcome.get('kicked') or ())} 个连接{sched_note}）",
-                        target=row_snapshot["target"],
-                    )
+                    if not lock_ack["persisted"]:
+                        pending.put((
+                            "log",
+                            f"{address}  ⚠ 最终锁定状态落盘失败（本地暂存备份未包含定时恢复计划，重启后定时将不会生效；请检查本地磁盘权限后重新设置定时恢复）",
+                            "warn",
+                        ))
+                        audit_log.write(
+                            "独占锁定",
+                            "锁定已生效但最终状态与定时恢复计划落盘失败（重启后定时不会生效）",
+                            level="WARN",
+                            target=row_snapshot["target"],
+                        )
+                    if outcome.get("kick_error"):
+                        kick_warn_count += 1
+                        pending.put((
+                            "log",
+                            f"{address}  ⚠ 独占锁定已生效并保存新凭据，但踢出其他 SSH 连接未完全成功：{outcome['kick_error']}",
+                            "warn",
+                        ))
+                        audit_log.write(
+                            "独占锁定",
+                            f"锁定已生效但踢出其他连接失败：{outcome['kick_error']}{sched_note}",
+                            level="WARN",
+                            target=row_snapshot["target"],
+                        )
+                    else:
+                        audit_log.write(
+                            "独占锁定",
+                            f"锁定成功（踢掉 {len(outcome.get('kicked') or ())} 个连接{sched_note}）",
+                            target=row_snapshot["target"],
+                        )
                 except Exception as exc:
                     pending.put(("log", f"{address}  独占锁定失败：{exc}", "fail"))
                     audit_log.write(
@@ -566,7 +623,7 @@ class ExclusiveDialogsMixin:
                         target=row_snapshot["target"],
                         redact_secrets=(temp_password, row_snapshot.get("password", "")),
                     )
-            pending.put(("done", job_idents, succeeded_targets, temp_password, saved_key_path))
+            pending.put(("done", job_idents, succeeded_targets, kick_warn_count, temp_password, saved_key_path))
 
         def poll():
             while not pending.empty():
@@ -594,26 +651,36 @@ class ExclusiveDialogsMixin:
                         append_log(f"前置安全检查未通过：0 / {total_count} 台通过，已阻止执行锁定。请先排查上方阻断项。", "fail")
                     return
                 elif kind == "stage_backup":
-                    _, ident, record, done_event = item
+                    _, ident, record, done_event, ack = item
                     row = self.targets.get(ident)
-                    if row is not None:
+                    if row is None:
+                        ack["error"] = "目标机器记录不存在"
+                    else:
+                        previous_exclusive = row.get("exclusive")
                         row["exclusive"] = record
-                        self.persist()
-                        self.refresh_overview()
+                        try:
+                            self.persist(raise_on_error=True, include_groups=False)
+                        except Exception as exc:
+                            row["exclusive"] = previous_exclusive
+                            ack["error"] = str(exc)
+                        else:
+                            ack["ok"] = True
+                            self.refresh_overview()
                     done_event.set()
                 elif kind == "rolled_back":
                     _, ident, done_event = item
                     row = self.targets.get(ident)
                     if row is not None:
                         row["exclusive"] = None
-                        self.persist()
+                        self.persist(include_groups=False)
                         self.refresh_overview()
                         self.render()
                     done_event.set()
                 elif kind == "locked":
-                    _, ident, new_password, record, done_event = item
+                    _, ident, new_password, record, done_event, lock_ack = item
                     row = self.targets.get(ident)
                     if row is not None:
+                        self._close_session(ident)
                         row["password"] = new_password
                         row["exclusive"] = record
                         row["failures"] = 0
@@ -622,14 +689,18 @@ class ExclusiveDialogsMixin:
                         row["key_status_note"] = ""
                         row["proc_password_failed"] = False
                         row["proc_password_blocked"].clear()
+                        row.pop("auto_restore_missed", None)
+                        row.pop("auto_restore_failed", None)
+                        row.pop("auto_restore_attempts", None)
+                        row.pop("auto_restore_retry_at", None)
                         row["due"] = 0
-                        self.persist()
+                        lock_ack["persisted"] = bool(self.persist(include_groups=False))
                         self._sync_sleep_prevention()
                         self.refresh_overview()
                         self.render()
                     done_event.set()
                 elif kind == "done":
-                    _, job_idents, succeeded_targets, used_pw, used_key_path = item
+                    _, job_idents, succeeded_targets, kick_warn_count, used_pw, used_key_path = item
                     for ident in job_idents:
                         row = self.targets.get(ident)
                         if row is not None:
@@ -651,7 +722,14 @@ class ExclusiveDialogsMixin:
                         summary_state["text"] = "\n".join(lines)
                         summary_state["key_path"] = first_key
                         copy_summary_btn.configure(state="normal")
-                        append_log(f"完成：成功锁定 {len(succeeded_targets)} / {len(job_idents)} 台机器。", "pass")
+                        if kick_warn_count:
+                            append_log(
+                                f"完成：已锁定 {len(succeeded_targets)} / {len(job_idents)} 台机器"
+                                f"（其中 {kick_warn_count} 台踢出其他 SSH 连接存在警告，请核对上方日志）。",
+                                "warn",
+                            )
+                        else:
+                            append_log(f"完成：成功锁定 {len(succeeded_targets)} / {len(job_idents)} 台机器。", "pass")
                         if used_key_path:
                             append_log(f"临时私钥已保存至：{used_key_path}", "head")
                         elif first_key:
@@ -851,11 +929,31 @@ class ExclusiveDialogsMixin:
                             on_output=lambda msg, host=address: pending.put(("log", f"{host}  {msg}")),
                             transport=live_transport,
                         )
+                    if outcome.get("verified") is False:
+                        raise exclusive.RestoreVerificationError(
+                            f"原密码登录验证未通过（{outcome.get('verify_error') or '验证失败'}），已保留本地独占备份与临时私钥",
+                            remote=outcome.get("remote"),
+                            verify_error=outcome.get("verify_error"),
+                            original_password=outcome.get("original_password", ""),
+                            temp_key_path=outcome.get("temp_key_path"),
+                        )
                     done_event = threading.Event()
                     pending.put(("restored", ident, outcome["original_password"], outcome.get("temp_key_path"), delete_temp_keys, done_event))
                     done_event.wait(timeout=15)
                     restored_count += 1
                     audit_log.write("独占恢复", "手动恢复解锁成功（原始公钥与密码已还原）", target=row_snapshot["target"])
+                except exclusive.RestoreVerificationError as exc:
+                    done_event = threading.Event()
+                    pending.put(("restore_unverified", ident, str(exc), done_event))
+                    done_event.wait(timeout=15)
+                    pending.put(("log", f"{address}  ⚠ 恢复后原密码验登失败：{exc}"))
+                    audit_log.write(
+                        "独占恢复",
+                        f"远端恢复已执行但原密码验登失败（已保留本地备份与临时私钥）：{exc}",
+                        level="ERROR",
+                        target=row_snapshot["target"],
+                        redact_secrets=(row_snapshot.get("password", ""),),
+                    )
                 except Exception as exc:
                     pending.put(("log", f"{address}  恢复解锁失败：{exc}"))
                     audit_log.write(
@@ -891,11 +989,30 @@ class ExclusiveDialogsMixin:
                         row.pop("auto_restore_attempts", None)
                         row.pop("auto_restore_retry_at", None)
                         row["due"] = 0
-                        self.persist()
+                        persisted = bool(self.persist(include_groups=False))
                         self._sync_sleep_prevention()
-                        if delete_temp_keys and self._cleanup_unused_temp_key(temp_key_path):
+                        if persisted and delete_temp_keys and self._cleanup_unused_temp_key(temp_key_path):
                             append_log(f"已清理不再使用的本地临时私钥：{temp_key_path}")
                             audit_log.write("独占恢复", f"已清理不再共用的本地临时私钥：{temp_key_path}", target=row["target"])
+                        elif not persisted:
+                            append_log("⚠ 远端已恢复解锁，但本地配置写盘失败，已保留本地临时私钥以防重启后失联。")
+                            audit_log.write("独占恢复", "远端已恢复解锁，但本地配置写盘失败，已保留本地临时私钥", level="WARN", target=row["target"])
+                        self.refresh_overview()
+                        self.render()
+                    done_event.set()
+                elif kind == "restore_unverified":
+                    _, ident, err_text, done_event = item
+                    row = self.targets.get(ident)
+                    if row is not None and row.get("exclusive"):
+                        row["exclusive"]["state"] = "restore_unverified"
+                        row["exclusive"]["credentials_active"] = False
+                        row["exclusive"].pop("auto_restore_at", None)
+                        row["exclusive"].pop("auto_restore_cleanup_key", None)
+                        row["exclusive"]["restore_verify_error"] = err_text
+                        row["auto_restore_failed"] = err_text
+                        row["resource_status"] = f"恢复后原密码验登失败（已保留本地备份与临时私钥，请先核实再重试）：{err_text}"
+                        self.persist(include_groups=False)
+                        self._sync_sleep_prevention()
                         self.refresh_overview()
                         self.render()
                     done_event.set()

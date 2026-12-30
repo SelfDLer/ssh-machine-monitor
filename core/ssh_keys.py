@@ -645,6 +645,7 @@ def apply_authorized_keys_change(
     verify_new_key_path=None,
     on_output=None,
     transport=None,
+    allow_unverified_replace=False,
 ):
     """Safely append and/or replace targeted keys in remote ~/.ssh/authorized_keys.
 
@@ -688,6 +689,24 @@ def apply_authorized_keys_change(
     if not normalized_add and not clean_remove:
         raise ValueError("没有需要添加或移除的公钥变更（新公钥与勾选的旧公钥相同，或未选择任何操作）")
 
+    if normalized_add and clean_remove and not allow_unverified_replace:
+        if not verify_new_key_path or not os.path.isfile(verify_new_key_path):
+            raise RuntimeError(
+                "替换公钥（同时追加新公钥并移除旧公钥）需要可用的本机配套私钥，以便先验证新公钥可免密登录；"
+                "当前缺少可用私钥，已中止操作以防删除旧公钥后失联"
+            )
+        priv_check = validate_private_key_file(verify_new_key_path)
+        if not priv_check.get("ok"):
+            raise RuntimeError(
+                f"替换公钥时提供的本机私钥不可用（{priv_check.get('error') or '无法解析'}），"
+                "无法验证新公钥可免密登录，已中止操作以防删除旧公钥后失联"
+            )
+        priv_identity = (priv_check["key_type"], priv_check["key_blob"])
+        if priv_identity not in add_identity_set:
+            raise RuntimeError(
+                "替换公钥时提供的本机私钥与待添加的新公钥不配对，无法验证新公钥可免密登录，已中止操作以防删除旧公钥后失联"
+            )
+
     log = on_output or (lambda _msg: None)
     target_user = row["target"][2]
     cmd = build_modify_authorized_keys_command(target_user)
@@ -730,6 +749,10 @@ def apply_authorized_keys_change(
                         raise RuntimeError(
                             f"新公钥已写入但免密登录验证未通过（{verify_error}），已中止删除旧公钥以确保访问安全"
                         )
+            elif clean_remove and not allow_unverified_replace:
+                raise RuntimeError(
+                    "新公钥已安全追加，但无法定位配套本地私钥完成免密登录验证，已中止删除旧公钥以确保访问安全"
+                )
 
         if clean_remove:
             step_label = "阶段 3：新公钥验证通过，正在精准移除勾选的旧公钥…" if normalized_add else "正在精准移除勾选的旧公钥…"

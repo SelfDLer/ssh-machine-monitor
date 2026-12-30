@@ -6,16 +6,21 @@ on:
       version:
         description: "Release version (without leading v)"
         required: false
-        default: "0.11.4"
+        default: "0.12.0"
       macos_runner:
         description: "macOS arm64 runner image"
         required: false
-        default: "macos-26"
+        default: "macos-15"
         type: choice
         options:
           - macos-26
           - macos-latest
           - macos-15
+      publish_release:
+        description: "Attach built packages to GitHub Release v<version> (for manual backfill)"
+        required: false
+        default: false
+        type: boolean
   push:
     branches:
       - main
@@ -63,7 +68,7 @@ jobs:
           elif [[ -n "${{ github.event.inputs.version }}" ]]; then
             VER="${{ github.event.inputs.version }}"
           else
-            VER="0.11.4"
+            VER="0.12.0"
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
 
@@ -73,11 +78,15 @@ jobs:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
           APP_NAME="MachineMonitor-v${VERSION}"
+          VER_FILE="${RUNNER_TEMP}/version_info_${VERSION}.txt"
+          python scripts/gen_version_info.py --version "${VERSION}" --filename "${APP_NAME}.exe" --output "${VER_FILE}"
           python -m PyInstaller \
             --noconfirm \
             --clean \
+            --noupx \
             --onefile \
             --windowed \
+            --version-file "${VER_FILE}" \
             --hidden-import cryptography.hazmat.primitives.asymmetric.ed25519 \
             --distpath dist/release \
             --name "${APP_NAME}" \
@@ -97,7 +106,8 @@ jobs:
           if-no-files-found: error
 
   build-macos-arm64:
-    runs-on: ${{ inputs.macos_runner || 'macos-26' }}
+    # Alternate arm64 images on capacity retries. Respect manual runner selection.
+    runs-on: ${{ inputs.macos_runner || (contains(fromJSON('["2","4","6"]'), github.run_attempt) && 'macos-26' || 'macos-15') }}
     timeout-minutes: 18
     steps:
       - name: Checkout repository
@@ -141,7 +151,7 @@ jobs:
           elif [[ -n "${{ github.event.inputs.version }}" ]]; then
             VER="${{ github.event.inputs.version }}"
           else
-            VER="0.11.4"
+            VER="0.12.0"
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
 
@@ -168,10 +178,10 @@ jobs:
 
   publish-windows-release:
     needs: [build-windows]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
     runs-on: ubuntu-latest
     concurrency:
-      group: release-upload-${{ github.ref }}
+      group: release-upload-${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}', inputs.version || '0.12.0') }}
       cancel-in-progress: false
     permissions:
       contents: write
@@ -195,8 +205,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" == v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="v${INPUT_VERSION:-0.12.0}"
+          fi
           if ! gh release view "${TAG}" >/dev/null 2>&1; then
             gh release create "${TAG}" --title "Ascend 机器监控 ${TAG}" --generate-notes \
               || gh release view "${TAG}" >/dev/null 2>&1
@@ -205,10 +220,10 @@ jobs:
 
   publish-macos-release:
     needs: [build-macos-arm64]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
     runs-on: ubuntu-latest
     concurrency:
-      group: release-upload-${{ github.ref }}
+      group: release-upload-${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}', inputs.version || '0.12.0') }}
       cancel-in-progress: false
     permissions:
       contents: write
@@ -232,8 +247,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" == v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="v${INPUT_VERSION:-0.12.0}"
+          fi
           if ! gh release view "${TAG}" >/dev/null 2>&1; then
             gh release create "${TAG}" --title "Ascend 机器监控 ${TAG}" --generate-notes \
               || gh release view "${TAG}" >/dev/null 2>&1

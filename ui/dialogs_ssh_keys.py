@@ -536,6 +536,18 @@ class SshKeysDialogsMixin:
                 messagebox.showerror("无有效移除项", "没有可移除的旧公钥。", parent=dialog)
                 return
 
+            if mode in ("local", "paste") and add_keys_list and effective_removes and not verify_priv_path:
+                messagebox.showerror(
+                    "无法安全替换公钥",
+                    "同时追加新公钥并移除旧公钥时，必须有可用的本机无口令配套私钥，以便先验证新公钥可正常免密登录，再删除旧公钥。\n\n"
+                    "当前所选/粘贴的新公钥未匹配到可用的本机无口令私钥，已阻止直接替换以防失联。\n"
+                    "建议：\n"
+                    "1. 先取消勾选旧公钥，仅追加新公钥并手动确认新密钥可登录后，再用「仅移除旧公钥」清理；或\n"
+                    "2. 选择本机已有无口令配套私钥的密钥，或使用「新建 Ed25519 密钥对」。",
+                    parent=dialog,
+                )
+                return
+
             # Extra safety confirmation when removing non-local keys (possibly colleagues' keys!)
             non_local_removes = [r for r in effective_removes if not r["is_local"]]
             if non_local_removes:

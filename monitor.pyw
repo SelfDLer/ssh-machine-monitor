@@ -29,16 +29,19 @@ from ui import (
     BatchDialogsMixin,
     ConnectionInfoMixin,
     ExclusiveDialogsMixin,
+    FloatingWidgetMixin,
     GroupDialogsMixin,
     LogViewerMixin,
     ProcessPanelMixin,
     SshKeysDialogsMixin,
     TableInteractionMixin,
+    build_status_icons,
 )
 
 
 class Monitor(
     TableInteractionMixin,
+    FloatingWidgetMixin,
     ProcessPanelMixin,
     ConnectionInfoMixin,
     LogViewerMixin,
@@ -49,21 +52,26 @@ class Monitor(
 ):
     TERMINAL_MENU_LABEL = TERMINAL_MENU_LABEL
 
-    def __init__(self, root):
+    def __init__(self, root, activation_handle=None):
         self.root = root
-        root.title("Ascend 机器监控 v0.11.4")
+        self._activation_handle = activation_handle
+        root.title("Ascend 机器监控 v0.12.0")
         root.minsize(960, 620)
         root.configure(bg="#f3f6fa")
         self.center_window(root, 1280, 840)
         self._setup_styles(root)
+        self._init_floating_state()
         self._build_main_window(root)
         self._build_entry_dialog(root)
         self._init_runtime_state()
         has_missed_schedules = self._load_saved_state()
         self.refresh_group_selector()
         self._sync_sleep_prevention()
-        audit_log.write("系统", f"启动 Ascend 机器监控 v0.11.4（已载入 {len(self.targets)} 台机器，当前分组：{self.active_group}）")
-        root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self._init_tray_icon()
+        if self._ui_prefs.get("floating_enabled"):
+            self.open_floating_widget(persist=False)
+        audit_log.write("系统", f"启动 Ascend 机器监控 v0.12.0（已载入 {len(self.targets)} 台机器，当前分组：{self.active_group}）")
+        root.protocol("WM_DELETE_WINDOW", self.on_window_close_request)
         if has_missed_schedules:
             root.after(450, self._notify_missed_schedules)
         root.after(100, self.tick)
@@ -89,6 +97,23 @@ class Monitor(
         style.configure("Treeview", rowheight=30, background="white", fieldbackground="white", borderwidth=0)
         style.configure("Treeview.Heading", padding=7, background="#e8eef6", foreground="#52667f", relief="flat")
         style.map("Treeview", background=[("selected", "#dbeafe")], foreground=[("disabled", "#999999")])
+        style.configure("Fleet.Treeview", rowheight=30, background="white", fieldbackground="white", borderwidth=0, indent=0)
+        style.map("Fleet.Treeview", background=[("selected", "#dbeafe")], foreground=[("disabled", "#999999")])
+        style.layout(
+            "Fleet.Treeview.Item",
+            [
+                (
+                    "Treeitem.padding",
+                    {
+                        "sticky": "nswe",
+                        "children": [
+                            ("Treeitem.image", {"side": "left", "sticky": ""}),
+                            ("Treeitem.text", {"sticky": "nswe"}),
+                        ],
+                    },
+                )
+            ],
+        )
         style.configure("TNotebook", background="#f3f6fa", borderwidth=0)
         style.configure("TNotebook.Tab", padding=(14, 5), background="#e8eef6")
         style.map("TNotebook.Tab", background=[("selected", "#ffffff")])
@@ -101,6 +126,8 @@ class Monitor(
         ttk.Label(header, text="Ascend 机器监控", style="Title.TLabel").pack(side="left")
         ttk.Button(header, text="＋ 添加机器", style="Primary.TButton", command=self.new_machine).pack(side="right")
         ttk.Button(header, text="运行日志", command=self.open_log_dialog).pack(side="right", padx=(0, 8))
+        self.floating_btn = ttk.Button(header, text="悬浮窗", command=self.toggle_floating_widget)
+        self.floating_btn.pack(side="right", padx=(0, 8))
         summary_row = ttk.Frame(frame)
         summary_row.pack(fill="x", pady=(4, 6))
         self.summary = ttk.Label(summary_row, text="添加机器开始监控", style="Summary.TLabel")
@@ -169,14 +196,16 @@ class Monitor(
             "进程数": "进程数",
             "最近检测": "最近检测",
         }
+        self._status_icons = build_status_icons(root)
         self.sort_column = "地址"
         self.sort_reverse = False
         self.table = self.make_table(
             fleet,
             tuple(self._column_labels.keys()),
-            (145, 105, 112, 125, 115, 112, 92, 92, 122, 66, 84),
+            (176, 105, 112, 125, 115, 112, 92, 92, 122, 66, 84),
             5,
             expand=True,
+            tree_first_column=True,
         )
         self._update_sort_headings()
         self.table.configure(selectmode="extended")
@@ -318,6 +347,9 @@ class Monitor(
         self.defined_groups = []
         self.active_group = storage.ALL_GROUP
         self._group_display_map = {}
+        self._storage_load_failed = False
+        self._storage_load_error = ""
+        self._storage_corrupt_backup = None
 
     def _session_auth_sig(self, row_like, target, password, known):
         info = (row_like or {}).get("exclusive") or {}
@@ -416,12 +448,37 @@ class Monitor(
                     ssh_transport.close_session_pair(session.get("sock"), transport)
 
     def _load_saved_state(self):
+        self._storage_load_failed = False
+        self._storage_load_error = ""
+        self._storage_corrupt_backup = None
         try:
             loaded_rows = storage.load()
         except Exception as exc:
-            loaded_rows = []
+            self._storage_load_failed = True
+            self._storage_load_error = str(exc)
+            loaded_rows = list(getattr(exc, "rows", None) or [])
+            backup_path = getattr(exc, "backup_path", None)
+            self._storage_corrupt_backup = backup_path
             account_hint = "Windows 账户" if IS_WINDOWS else ("macOS 钥匙串" if IS_MACOS else "本地加密密钥")
-            messagebox.showerror("读取保存信息失败", f"无法恢复机器信息，请检查配置文件或 {account_hint}。\n{exc}")
+            backup_note = f"\n原配置文件已自动备份至：\n{backup_path}\n" if backup_path else "\n"
+            partial_note = (
+                f"\n其余 {len(loaded_rows)} 台可读机器已以只读保护模式载入（仍可查看凭据或恢复解锁）。"
+                if loaded_rows
+                else ""
+            )
+            audit_log.write(
+                "系统",
+                f"读取配置文件失败，已禁止覆盖写入原配置（{exc}）"
+                + (f"；备份路径：{backup_path}" if backup_path else ""),
+                level="ERROR",
+            )
+            messagebox.showerror(
+                "读取保存信息失败（已禁止覆盖原配置）",
+                f"无法完整恢复机器信息，请检查配置文件或 {account_hint}。\n{exc}"
+                f"{backup_note}"
+                "为防止覆盖丢失原有机器记录与独占加密备份，本次会话已暂停写入配置文件。"
+                f"{partial_note}\n请先排查或修复原配置后重启程序。",
+            )
         if loaded_rows:
             group_meta = storage.load_groups()
             self.defined_groups = list(group_meta.get("groups", []))
@@ -436,7 +493,7 @@ class Monitor(
         has_missed_schedules = False
         for row in loaded_rows:
             info = row.get("exclusive")
-            if info and info.get("auto_restore_at"):
+            if info and info.get("state") == "locked" and info.get("auto_restore_at"):
                 scheduled_dt = exclusive.parse_iso_datetime(info.get("auto_restore_at"))
                 if scheduled_dt is not None and scheduled_dt <= startup_now:
                     row["auto_restore_missed"] = True
@@ -444,7 +501,17 @@ class Monitor(
             self.insert(row)
         return has_missed_schedules
 
-    def on_close(self):
+    def on_close(self, force=False):
+        if not force and (getattr(self, "action_busy", False) or getattr(self, "_auto_restore_running", False)):
+            self._show_main_window()
+            messagebox.showwarning(
+                "操作进行中，暂不可退出",
+                "当前正在执行独占锁定、恢复解锁或批量远程操作。\n"
+                "为防止中断正在进行的密码/密钥变更或自动回滚，请等待当前操作完成后再退出程序。",
+                parent=self.root,
+            )
+            return False
+        self._closing = True
         if getattr(self, "_proc_sash_after_id", None):
             try:
                 self.root.after_cancel(self._proc_sash_after_id)
@@ -454,9 +521,15 @@ class Monitor(
         if self._sleep_prevented:
             set_prevent_idle_sleep(False)
             self._sleep_prevented = False
+        self.close_floating_widget(restore_main=False, persist=False)
+        self._stop_tray_icon()
+        if getattr(self, "_activation_handle", None):
+            platform_utils.close_activation_signal(self._activation_handle)
+            self._activation_handle = None
         self._close_all_sessions()
         audit_log.write("系统", "正常关闭程序并释放全部 SSH 长连接")
         self.root.destroy()
+        return True
 
     def center_window(self, window, width, height, parent=None, fit_content=False):
         window.update_idletasks()
@@ -544,13 +617,37 @@ class Monitor(
                 values[0] = "采集异常"
         if values[0] in ("驱动卡死", "采集异常", "采集超时"):
             tag = "error"
-        elif values[0].startswith(("有进程占用", "有负载")) or "异常" in values[0]:
+        elif values[0].startswith(("有进程占用", "有负载")):
             tag = "busy"
         elif values[0] == "未知":
             tag = "unknown"
         else:
             tag = "ok"
         return tuple(values), tag
+
+    def row_status_flags(self, row, values=None, tag=None):
+        if values is None or tag is None:
+            values, tag = self.row_status_summary(row)
+        info = row.get("exclusive") or None
+        is_locked = bool(info)
+        is_collection_error = tag == "error" or "异常" in values[0]
+        is_conn_error = bool(row.get("paused")) or int(row.get("failures", 0) or 0) > 0
+        is_exclusive_error = bool(info) and (
+            info.get("state") != "locked"
+            or bool(row.get("auto_restore_missed"))
+            or bool(row.get("auto_restore_failed"))
+        )
+        return (is_collection_error or is_conn_error or is_exclusive_error), is_locked
+
+    def row_badge_key(self, row, values=None, tag=None):
+        is_error, is_locked = self.row_status_flags(row, values=values, tag=tag)
+        if is_error and is_locked:
+            return "error_lock"
+        if is_error:
+            return "error"
+        if is_locked:
+            return "lock"
+        return "none"
 
     def column_sort_value(self, row, column):
         values, _ = self.row_status_summary(row)
@@ -619,7 +716,8 @@ class Monitor(
             arrow = ""
             if col == self.sort_column:
                 arrow = " ▼" if self.sort_reverse else " ▲"
-            self.table.heading(col, text=label + arrow, anchor="center", command=lambda c=col: self.sort_by_column(c))
+            heading_id = "#0" if col == "地址" else col
+            self.table.heading(heading_id, text=label + arrow, anchor="center", command=lambda c=col: self.sort_by_column(c))
 
     def sort_by_column(self, column):
         if column not in self._column_labels:
@@ -656,10 +754,14 @@ class Monitor(
         return ", ".join(groups) if groups else "—"
 
     def persist_groups(self):
+        if getattr(self, "_storage_load_failed", False):
+            return False
         try:
             storage.save_groups(self.all_group_names(), self.active_group)
+            return True
         except Exception as exc:
             messagebox.showerror("保存分组失败", f"分组配置尚未保存到磁盘。\n{exc}")
+            return False
 
     def refresh_group_selector(self):
         all_names = self.all_group_names()
@@ -722,14 +824,22 @@ class Monitor(
         address = f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"
         status_text = row.get("display_status") or ("已暂停" if row["paused"] else "等待连接")
         last_checked = row.get("last_checked", "—")
-        self.table.insert("", index, iid=ident, values=(
-            address,
-            self.format_groups(row),
-            status_text,
-            self.exclusive_label(row),
-            "未知", "—", "—", "—", "—", "—",
-            last_checked,
-        ))
+        badge_key = self.row_badge_key(row)
+        self.table.insert(
+            "",
+            index,
+            iid=ident,
+            text=address,
+            image=self._status_icons[badge_key],
+            values=(
+                address,
+                self.format_groups(row),
+                status_text,
+                self.exclusive_label(row),
+                "未知", "—", "—", "—", "—", "—",
+                last_checked,
+            ),
+        )
 
     def rebuild_table(self, keep_selection=True):
         previous_selection = list(self.table.selection()) if keep_selection else []
@@ -813,7 +923,7 @@ class Monitor(
             return f"{base} · 定时已过期"
         if row.get("auto_restore_failed"):
             return f"{base} · 定时失败"
-        scheduled = info.get("auto_restore_at")
+        scheduled = info.get("auto_restore_at") if info.get("state") == "locked" else None
         if scheduled:
             short = exclusive.format_restore_time_short(scheduled)
             if short:
@@ -824,7 +934,7 @@ class Monitor(
         pending_count = 0
         for row in self.targets.values():
             info = row.get("exclusive")
-            if (info and info.get("auto_restore_at")
+            if (info and info.get("state") == "locked" and info.get("auto_restore_at")
                     and not row.get("auto_restore_missed")
                     and not row.get("auto_restore_failed")):
                 pending_count += 1
@@ -876,6 +986,14 @@ class Monitor(
                             outcome = exclusive.restore_machine(row_snapshot, transport=live_transport)
                         else:
                             outcome = exclusive.restore_machine(row_snapshot)
+                    if outcome.get("verified") is False:
+                        raise exclusive.RestoreVerificationError(
+                            f"原密码登录验证未通过（{outcome.get('verify_error') or '验证失败'}），已保留本地独占备份与临时私钥",
+                            remote=outcome.get("remote"),
+                            verify_error=outcome.get("verify_error"),
+                            original_password=outcome.get("original_password", ""),
+                            temp_key_path=outcome.get("temp_key_path"),
+                        )
                     done_event = threading.Event()
                     self._auto_restore_queue.put((
                         "restored",
@@ -887,6 +1005,9 @@ class Monitor(
                     ))
                     done_event.wait(timeout=15)
                     succeeded += 1
+                except exclusive.RestoreVerificationError as exc:
+                    failed += 1
+                    self._auto_restore_queue.put(("verify_failed", ident, str(exc)))
                 except Exception as exc:
                     failed += 1
                     self._auto_restore_queue.put(("failed", ident, str(exc)))
@@ -895,12 +1016,23 @@ class Monitor(
         threading.Thread(target=auto_worker, args=(jobs,), daemon=True).start()
 
     def _cleanup_unused_temp_key(self, temp_key_path):
-        if not temp_key_path:
+        if not temp_key_path or getattr(self, "_storage_load_failed", False):
             return False
-        still_used = any(
-            (other.get("exclusive") or {}).get("temp_key_path") == temp_key_path
-            for other in self.targets.values()
-        )
+        target_norm = os.path.normcase(os.path.abspath(str(temp_key_path)))
+        still_used = False
+        for other in self.targets.values():
+            info = other.get("exclusive") or {}
+            candidates = (
+                info.get("temp_key_path"),
+                info.get("auth_key_path"),
+                other.get("ssh_key_path"),
+            )
+            for cand in candidates:
+                if cand and os.path.normcase(os.path.abspath(str(cand))) == target_norm:
+                    still_used = True
+                    break
+            if still_used:
+                break
         if not still_used and os.path.isfile(temp_key_path):
             try:
                 os.unlink(temp_key_path)
@@ -934,11 +1066,36 @@ class Monitor(
                     row["due"] = 0 if self.is_in_active_group(row) else float("inf")
                     row["resource_status"] = f"已于 {datetime.now().strftime('%H:%M:%S')} 定时自动恢复解锁（原始公钥与密码已还原）"
                     audit_log.write("定时恢复", "自动恢复解锁成功（原始公钥与密码已还原）", target=row["target"])
-                    self.persist()
-                    if delete_temp_keys and self._cleanup_unused_temp_key(temp_key_path):
+                    persisted = bool(self.persist(include_groups=False))
+                    if persisted and delete_temp_keys and self._cleanup_unused_temp_key(temp_key_path):
                         audit_log.write("定时恢复", f"已清理不再共用的本地临时私钥：{temp_key_path}", target=row["target"])
+                    elif not persisted:
+                        row["resource_status"] = "远端已恢复解锁，但本地配置写盘失败（已保留本地临时私钥，请检查磁盘权限）"
+                        audit_log.write("定时恢复", "远端已恢复解锁，但本地配置写盘失败，已保留本地临时私钥", level="WARN", target=row["target"])
                     changed = True
                 done_event.set()
+            elif kind == "verify_failed":
+                _, ident, err_text = item
+                row = self.targets.get(ident)
+                if row is not None:
+                    if row.get("exclusive"):
+                        row["exclusive"]["state"] = "restore_unverified"
+                        row["exclusive"]["credentials_active"] = False
+                        row["exclusive"].pop("auto_restore_at", None)
+                        row["exclusive"].pop("auto_restore_cleanup_key", None)
+                        row["exclusive"]["restore_verify_error"] = err_text
+                    row["auto_restore_failed"] = err_text
+                    row["resource_status"] = (
+                        f"定时恢复已执行远端还原，但原密码验登失败（已停止自动重试并保留本地备份与临时私钥，请人工核实）：{err_text}"
+                    )
+                    audit_log.write(
+                        "定时恢复",
+                        f"远端恢复已执行但原密码验登失败，已停止自动重试并保留备份：{err_text}",
+                        level="ERROR",
+                        target=row["target"],
+                    )
+                    self.persist(include_groups=False)
+                    changed = True
             elif kind == "failed":
                 _, ident, err_text = item
                 row = self.targets.get(ident)
@@ -990,7 +1147,7 @@ class Monitor(
         due_idents = []
         for ident, row in self.targets.items():
             info = row.get("exclusive")
-            if not info or not info.get("auto_restore_at"):
+            if not info or info.get("state") != "locked" or not info.get("auto_restore_at"):
                 continue
             if row.get("exclusive_busy") or row.get("auto_restore_missed") or row.get("auto_restore_failed"):
                 continue
@@ -1087,15 +1244,19 @@ class Monitor(
         abnormal = 0
         for ident, row in visible:
             values, tag = self.row_status_summary(row)
-            if tag == "error":
+            if tag == "error" or "异常" in values[0]:
                 abnormal += 1
             if not self.table.exists(ident):
                 continue
+            ip, port, _user = row["target"]
+            address = f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"
+            badge_key = self.row_badge_key(row, values=values, tag=tag)
+            self.table.set(ident, "地址", address)
             self.table.set(ident, "分组", self.format_groups(row))
             self.table.set(ident, "独占状态", self.exclusive_label(row))
             for column, value in zip(("占用状态", "占用 NPU", "负载未归属", "平均利用率", "显存 GiB", "进程数"), values):
                 self.table.set(ident, column, value)
-            self.table.item(ident, tags=(tag,))
+            self.table.item(ident, text=address, image=self._status_icons[badge_key], tags=(tag,))
         if self.active_group == storage.ALL_GROUP:
             prefix = f"机器 {len(visible_rows)} 台"
         else:
@@ -1106,6 +1267,7 @@ class Monitor(
         if locked:
             summary += f"    ·    已独占 {locked} 台"
         self.summary.configure(text=summary)
+        self._update_floating_widget()
 
     def set_text(self, widget, value):
         widget.configure(state="normal")
@@ -1127,6 +1289,7 @@ class Monitor(
             text=f"已选 {len(names)} 台（右键操作）" if names else "右键选中行操作"
         )
         has_locked = any(bool(self.targets[ident].get("exclusive")) for ident in selected)
+        has_confirmed_locked = any((self.targets[ident].get("exclusive") or {}).get("state") == "locked" for ident in selected)
         has_unlocked = any(not bool(self.targets[ident].get("exclusive")) for ident in selected)
         can_edit = len(names) == 1 and not bool(self.targets[selected[0]].get("exclusive"))
         for label, enabled in (
@@ -1134,7 +1297,7 @@ class Monitor(
             ("连接与凭据…", len(names) >= 1),
             ("一键独占锁定…", has_unlocked),
             ("一键恢复解锁…", has_locked),
-            ("设置定时恢复…", has_locked),
+            ("设置定时恢复…", has_confirmed_locked),
             ("编辑连接…", can_edit),
             ("管理 / 推送公钥…", has_unlocked),
         ):
@@ -1158,10 +1321,16 @@ class Monitor(
         devices = data.get("devices", [])
         processes = data.get("processes", [])
         for device in devices:
+            if device.get("health") and device["health"] != "OK":
+                dev_tag = "error"
+            elif device["occupation"] != "未发现占用进程":
+                dev_tag = "busy"
+            else:
+                dev_tag = "ok"
             self.device_table.insert("", "end", values=(
                 device["id"], device["name"], device["occupation"], device["health"],
                 device["utilization"], device["memory"], device["temperature"], device["power"]),
-                tags=("busy" if device["occupation"] != "未发现占用进程" else "ok",))
+                tags=(dev_tag,))
         for index, process in enumerate(processes):
             self.process_table.insert("", "end", iid=str(index), values=(
                 process["device"], process["pid"], process["name"], process["memory"], process["cwd"]))
@@ -1177,13 +1346,37 @@ class Monitor(
         if not matched_proc:
             self.hide_process_details(clear_selection=False)
 
-    def persist(self):
+    def persist(self, raise_on_error=False, include_groups=True):
+        if getattr(self, "_storage_load_failed", False):
+            backup_hint = (
+                f"\n原配置备份路径：{self._storage_corrupt_backup}"
+                if getattr(self, "_storage_corrupt_backup", None)
+                else ""
+            )
+            msg = (
+                "启动时读取配置文件失败，已禁止覆盖原配置文件以保护已有机器与独占加密备份。"
+                f"请先排查或修复原配置后重启程序。{backup_hint}"
+            )
+            if raise_on_error:
+                raise RuntimeError(msg)
+            messagebox.showerror("已阻止覆盖原配置", msg)
+            return False
         try:
             ordered = sorted(self.targets.values(), key=self.target_sort_key)
             storage.save(ordered)
-            storage.save_groups(self.all_group_names(), self.active_group)
         except Exception as exc:
+            if raise_on_error:
+                raise
             messagebox.showerror("保存失败", f"本次修改尚未保存到磁盘。\n{exc}")
+            return False
+        if include_groups:
+            try:
+                storage.save_groups(self.all_group_names(), self.active_group)
+            except Exception as exc:
+                audit_log.write("系统", f"机器配置已保存，但分组元数据保存失败：{exc}", level="WARN")
+                if not raise_on_error:
+                    messagebox.showwarning("分组保存失败", f"机器配置已保存，但分组列表写入失败：\n{exc}")
+        return True
 
     def insert(self, row):
         self.sequence += 1
@@ -1502,12 +1695,18 @@ class Monitor(
                         except Exception:
                             ssh_transport.close_session_pair(sock, None)
         except paramiko.BadAuthenticationType as exc:
-            status, pause = "认证失败：服务器不支持密码登录，允许方式 " + ", ".join(exc.allowed_types), False
+            status, pause = (
+                "认证失败：服务器不支持密码登录（允许方式 " + ", ".join(exc.allowed_types) + "），已立即暂停以防触发账户锁定",
+                True,
+            )
         except paramiko.AuthenticationException as exc:
             if exclusive._is_auth_timeout_error(exc):
                 status, pause = "连接超时：SSH 认证响应超时（服务器高负载或 PAM 响应缓慢，非密码错误）", False
             else:
-                status, pause = "认证失败：用户名或密码错误，或服务器禁止该账户登录（服务器未提供具体原因）", False
+                status, pause = (
+                    "认证失败：用户名或密码错误，或服务器禁止该账户登录；已立即暂停以防触发账户锁定（请编辑连接或重新连接）",
+                    True,
+                )
         except ConnectionRefusedError:
             status = "连接失败：端口拒绝连接，请检查 SSH 服务及端口"
         except TimeoutError as exc:
@@ -1538,6 +1737,10 @@ class Monitor(
                 self.events.put((ident, status, key, pause, resources, resource_status, generation))
 
     def tick(self):
+        if platform_utils.poll_activation_signal(getattr(self, "_activation_handle", None)):
+            self._show_main_window()
+        if self._drain_tray_actions():
+            return
         self._drain_auto_restore_events()
         updated_ids = set()
         while not self.events.empty():
@@ -1664,12 +1867,12 @@ class Monitor(
                     and row["due"] <= time.monotonic()):
                 row["due"] = float("inf")
                 row["in_flight"] = True
-                if not row.get("single_retry") and (not row["key"] or row.get("last_checked", "—") == "—"):
+                if not row.get("single_retry") and (not row.get("key") or row.get("last_checked", "—") == "—"):
                     row["display_status"] = "正在连接"
                     if self.table.exists(ident):
                         self.table.set(ident, "连接状态", "正在连接")
                 threading.Thread(target=self.probe, daemon=True, args=(
-                    ident, row["target"], row["password"], row["key"], dict(row), row.get("generation", 0)
+                    ident, row["target"], row["password"], row.get("key"), dict(row), row.get("generation", 0)
                 )).start()
         self._check_scheduled_restores()
         self.root.after(200, self.tick)
@@ -1681,8 +1884,10 @@ def run_smoke_test():
     assert storage.protect(storage.protect(probe), decrypt=True) == probe
     orig_load = storage.load
     orig_load_groups = storage.load_groups
+    orig_load_ui_prefs = storage.load_ui_prefs
     storage.load = lambda *a, **kw: []
     storage.load_groups = lambda *a, **kw: {"groups": [], "active_group": storage.ALL_GROUP}
+    storage.load_ui_prefs = lambda *a, **kw: storage.default_ui_prefs()
     window = tk.Tk()
     window.withdraw()
     try:
@@ -1694,6 +1899,7 @@ def run_smoke_test():
         window.destroy()
         storage.load = orig_load
         storage.load_groups = orig_load_groups
+        storage.load_ui_prefs = orig_load_ui_prefs
 
 
 if __name__ == "__main__":
@@ -1702,6 +1908,8 @@ if __name__ == "__main__":
         sys.exit(0)
     mutex_handle = acquire_single_instance_lock()
     if mutex_handle is False:
+        if platform_utils.signal_existing_instance():
+            sys.exit(0)
         temp_root = tk.Tk()
         temp_root.withdraw()
         messagebox.showwarning(
@@ -1711,9 +1919,11 @@ if __name__ == "__main__":
         )
         temp_root.destroy()
     else:
+        activation_handle = platform_utils.create_activation_signal()
         try:
             window = tk.Tk()
-            Monitor(window)
+            Monitor(window, activation_handle=activation_handle)
             window.mainloop()
         finally:
+            platform_utils.close_activation_signal(activation_handle)
             release_single_instance_lock(mutex_handle)

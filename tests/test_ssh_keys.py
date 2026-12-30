@@ -388,6 +388,47 @@ class SshKeysRemoteWorkflowTests(unittest.TestCase):
             self.assertIn("已中止删除旧公钥", str(ctx2.exception))
             self.assertEqual(len(events2), 1)  # Only add phase ran; remove phase was never executed!
 
+            # Case 3: Replacing old keys WITHOUT a valid local verify_new_key_path MUST be blocked before SSH!
+            with patch.object(exclusive, "_open_transport") as open_conn:
+                for bad_key_path in (None, str(Path(tmpdir) / "nonexistent_key")):
+                    with self.assertRaises(RuntimeError) as ctx3:
+                        ssh_keys.apply_authorized_keys_change(
+                            row,
+                            add_keys=[new_k["public_key"]],
+                            remove_identities=[(old_k["key_type"], old_k["key_blob"])],
+                            verify_new_key_path=bad_key_path,
+                        )
+                    self.assertIn("缺少可用私钥", str(ctx3.exception))
+            open_conn.assert_not_called()
+
+            # Case 3b: Replacing old keys with a MISMATCHED private key (valid keypair, but not matching new_k!) MUST be blocked!
+            other_k = ssh_keys.generate_local_keypair("id_other", ssh_dir=tmpdir, comment="other@pc")
+            with patch.object(exclusive, "_open_transport") as open_conn2:
+                for wrong_priv in (other_k["private_key_path"], old_k["private_key_path"]):
+                    with self.assertRaises(RuntimeError) as ctx3b:
+                        ssh_keys.apply_authorized_keys_change(
+                            row,
+                            add_keys=[new_k["public_key"]],
+                            remove_identities=[(old_k["key_type"], old_k["key_blob"])],
+                            verify_new_key_path=wrong_priv,
+                        )
+                    self.assertIn("不配对", str(ctx3b.exception))
+            open_conn2.assert_not_called()
+
+            # Case 4: Pure append (no removals) without verify_new_key_path remains allowed.
+            with patch.object(exclusive, "_open_transport", return_value=(Mock(), Mock())), \
+                    patch.object(npu, "execute", return_value=json.dumps({
+                        "ok": True, "added": [new_k["fingerprint"]], "already_present": [], "removed": [], "total_keys": 3
+                    })) as exec_add:
+                res_add = ssh_keys.apply_authorized_keys_change(
+                    row,
+                    add_keys=[new_k["public_key"]],
+                    remove_identities=[],
+                    verify_new_key_path=None,
+                )
+            self.assertEqual(res_add["added"], [new_k["fingerprint"]])
+            exec_add.assert_called_once()
+
     def test_remote_modify_script_preserves_other_keys_dedups_and_removes_targeted(self):
         """Execute the actual generated remote Python script against a temporary authorized_keys file."""
         with tempfile.TemporaryDirectory() as tmpdir:

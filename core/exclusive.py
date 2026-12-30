@@ -13,6 +13,7 @@ import paramiko
 from core import npu, ssh_transport
 from core.exclusive_scripts import (
     build_apply_lock_command,
+    build_cleanup_staged_backup_command,
     build_kick_ssh_command,
     build_preflight_check_command,
     build_restore_command,
@@ -37,10 +38,22 @@ KEY_TYPES = (
     "ssh-dss",
 )
 FORBIDDEN_BACKUP_DIRS = {
-    "/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64",
-    "/opt", "/proc", "/root", "/root/.ssh", "/run", "/sbin", "/srv",
-    "/sys", "/tmp", "/usr", "/var",
+    "/", "/bin", "/boot", "/data", "/dev", "/etc", "/home", "/lib", "/lib64",
+    "/media", "/mnt", "/mnt/share", "/opt", "/proc", "/root", "/root/.ssh",
+    "/run", "/sbin", "/srv", "/sys", "/tmp", "/usr", "/var", "/var/backups",
+    "/var/tmp", "/workspace",
 }
+
+
+class RestoreVerificationError(RuntimeError):
+    """Raised when remote restore already succeeded but post-restore login verification failed."""
+
+    def __init__(self, message, remote=None, verify_error=None, original_password="", temp_key_path=None):
+        super().__init__(message)
+        self.remote = remote
+        self.verify_error = verify_error
+        self.original_password = original_password
+        self.temp_key_path = temp_key_path
 
 
 def generate_temp_password(length=18):
@@ -520,33 +533,49 @@ def lock_machine(
             "temp_pubkey_fingerprint": _pubkey_fingerprint(normalized_keys.splitlines()[0]),
         }
         if on_backup_ready:
-            on_backup_ready(dict(backup_record))
+            try:
+                on_backup_ready(dict(backup_record))
+            except Exception:
+                try:
+                    cleanup_cmd = build_cleanup_staged_backup_command(target_user, clean_backup_dir)
+                    npu.execute(
+                        active_transport,
+                        cleanup_cmd,
+                        timeout=15,
+                        label="独占锁定（清理未应用的远端暂存备份）",
+                        elevation=row,
+                    )
+                except Exception:
+                    pass
+                raise
         log(f"阶段 2/4：已将原公钥迁移备份至 {stage['remote_backup_dir']} 并落盘本地加密备份，正在写入新公钥并更改临时密码…")
 
         apply_cmd = build_apply_lock_command(
             target_user, clean_backup_dir, kick_others=False, keep_same_ip=False
         )
-        npu.execute(
-            active_transport,
-            apply_cmd,
-            timeout=45,
-            label="独占锁定（替换密钥与密码）",
-            elevation=row,
-            stdin_payload={"temp_password": temp_password, "public_keys": normalized_keys},
-            redact_secrets=(temp_password, row["password"]),
-        )
-
-        # Verify new temporary password (and matching local private key if present)
-        # BEFORE kicking other SSH sessions, while the original authenticated SSH
-        # transport is still open for automatic rollback.
-        verify_key_path = matched_auth_key if (matched_auth_key and os.path.isfile(matched_auth_key)) else None
         pubkey_verified = None
-        log(
-            "阶段 3/4：正在使用新临时密码与本机私钥验证 SSH 登录（遇偶发握手超时将自动重试，通过后才踢掉其他连接）…"
-            if verify_key_path
-            else "阶段 3/4：正在使用新临时密码验证 SSH 登录（遇偶发握手超时将自动重试，通过后才踢掉其他连接）…"
-        )
+        stage_desc = "替换密钥或更改临时密码失败"
         try:
+            npu.execute(
+                active_transport,
+                apply_cmd,
+                timeout=45,
+                label="独占锁定（替换密钥与密码）",
+                elevation=row,
+                stdin_payload={"temp_password": temp_password, "public_keys": normalized_keys},
+                redact_secrets=(temp_password, row["password"]),
+            )
+
+            # Verify new temporary password (and matching local private key if present)
+            # BEFORE kicking other SSH sessions, while the original authenticated SSH
+            # transport is still open for automatic rollback.
+            stage_desc = "新凭据登录验证失败"
+            verify_key_path = matched_auth_key if (matched_auth_key and os.path.isfile(matched_auth_key)) else None
+            log(
+                "阶段 3/4：正在使用新临时密码与本机私钥验证 SSH 登录（遇偶发握手超时将自动重试，通过后才踢掉其他连接）…"
+                if verify_key_path
+                else "阶段 3/4：正在使用新临时密码验证 SSH 登录（遇偶发握手超时将自动重试，通过后才踢掉其他连接）…"
+            )
             verify_password_login(row, temp_password)
             if verify_key_path:
                 try:
@@ -555,8 +584,9 @@ def lock_machine(
                 except paramiko.PasswordRequiredException:
                     pubkey_verified = "passphrase_skipped"
                     log("提示：本机私钥受口令保护，已跳过自动免密验证（新临时密码登录验证已通过）。")
-        except Exception as verify_exc:
-            log(f"警告：新凭据登录验证失败（{verify_exc}），正在通过原 SSH 通道自动回滚…")
+            backup_record["credentials_active"] = True
+        except Exception as apply_or_verify_exc:
+            log(f"警告：{stage_desc}（{apply_or_verify_exc}），正在通过原 SSH 通道自动回滚…")
             try:
                 rollback_cmd = build_restore_command(target_user, clean_backup_dir)
                 npu.execute(
@@ -570,44 +600,68 @@ def lock_machine(
                 )
             except Exception as rollback_exc:
                 raise RuntimeError(
-                    f"新凭据登录验证失败（{verify_exc}），且自动回滚未确认成功（{rollback_exc}）；"
+                    f"{stage_desc}（{apply_or_verify_exc}），且自动回滚未确认成功（{rollback_exc}）；"
                     "本地与远端备份均保留，请点击「一键恢复解锁」完成恢复"
                 ) from rollback_exc
             if on_rollback:
                 on_rollback()
             raise RuntimeError(
-                f"新凭据登录验证失败（{verify_exc}），已自动回滚还原原始公钥与密码，未踢掉其他连接"
-            ) from verify_exc
+                f"{stage_desc}（{apply_or_verify_exc}），已自动回滚还原原始公钥与密码，未踢掉其他连接"
+            ) from apply_or_verify_exc
 
+        kick_error = None
         if kick_others:
-            kick_cmd = build_kick_ssh_command(keep_same_ip=keep_same_ip)
-            kick_raw = npu.execute(
-                active_transport,
-                kick_cmd,
-                timeout=30,
-                label="独占锁定（踢掉其他 SSH 连接）",
-                elevation=row,
-            )
-            kick_res = json.loads(kick_raw)
-            kicked = kick_res.get("kicked", [])
-            kept_same_ip = kick_res.get("kept_same_ip", [])
+            try:
+                kick_cmd = build_kick_ssh_command(keep_same_ip=keep_same_ip)
+                kick_raw = npu.execute(
+                    active_transport,
+                    kick_cmd,
+                    timeout=30,
+                    label="独占锁定（踢掉其他 SSH 连接）",
+                    elevation=row,
+                )
+                kick_res = json.loads(kick_raw)
+                kicked = kick_res.get("kicked", [])
+                kept_same_ip = kick_res.get("kept_same_ip", [])
+                failed_kicks = kick_res.get("failed_kicks") or []
+                if failed_kicks:
+                    kick_error = "部分 SSH 会话未能终止：" + "; ".join(
+                        f"PID {item.get('pid')} ({item.get('error', '未知错误')})"
+                        for item in failed_kicks
+                    )
+                    log(
+                        f"警告：新公钥与临时密码已生效且验证通过，但{kick_error}；"
+                        "已保留独占锁定状态与新凭据，请留意是否仍有旧会话在线。"
+                    )
+            except Exception as kick_exc:
+                kick_error = str(kick_exc).strip() or type(kick_exc).__name__
+                log(
+                    f"警告：新公钥与临时密码已生效且验证通过，但踢出其他 SSH 连接失败（{kick_error}）；"
+                    "已保留独占锁定状态与新凭据，请留意是否仍有旧会话在线。"
+                )
     finally:
         if owned_sock is not None:
             ssh_transport.close_session_pair(owned_sock, active_transport)
 
     backup_record["state"] = "locked"
     backup_record["kicked_count"] = len(kicked)
+    if kick_error:
+        backup_record["kick_error"] = kick_error
     verify_desc = "新密码与私钥免密登录验证通过" if pubkey_verified is True else "新密码登录验证通过"
-    summary = f"阶段 4/4：独占锁定完成（{verify_desc}，踢掉 {len(kicked)} 个其他 SSH 连接"
-    if kept_same_ip:
-        summary += f"，保留 {len(kept_same_ip)} 个同源 IP 连接"
-    summary += "）"
+    if kick_error:
+        summary = f"阶段 4/4：独占锁定已生效（{verify_desc}，但踢出其他 SSH 连接失败：{kick_error}）"
+    else:
+        summary = f"阶段 4/4：独占锁定完成（{verify_desc}，踢掉 {len(kicked)} 个其他 SSH 连接"
+        if kept_same_ip:
+            summary += f"，保留 {len(kept_same_ip)} 个同源 IP 连接"
+        summary += "）"
     log(summary)
 
     return {
         "backup": backup_record,
         "kicked": kicked,
         "kept_same_ip": kept_same_ip,
+        "kick_error": kick_error,
         "verified": True,
         "pubkey_verified": pubkey_verified,
         "verify_error": None,
@@ -653,7 +707,8 @@ def restore_machine(row, on_output=None, transport=None):
     if res is None:
         log("阶段 1/3：连接服务器准备恢复原始公钥与密码…")
         key_candidates = []
-        for candidate in (temp_key_path, auth_key_path):
+        row_ssh_key = str(row.get("ssh_key_path") or "").strip() or None
+        for candidate in (temp_key_path, auth_key_path, row_ssh_key):
             if candidate and candidate not in key_candidates and os.path.isfile(candidate):
                 key_candidates.append(candidate)
 
@@ -710,8 +765,21 @@ def restore_machine(row, on_output=None, transport=None):
     ak_msg = "已还原" if res.get("authorized_keys") == "restored" else "已移除临时文件（原无公钥文件）"
     src_note = "，已自动回退本地加密备份" if res.get("source") == "local_fallback" else ""
     faillock_note = "，已清理 faillock 锁定计数" if res.get("faillock_reset") else ""
+    if original_password and not verified:
+        log(
+            f"阶段 3/3：警告 — 远端恢复命令已执行（公钥{ak_msg}{src_note}，密码恢复方式 {res.get('password_method')}{faillock_note}），"
+            f"但原密码登录验证失败（{verify_error}）；已保留本地独占记录与临时私钥，请排查后重试恢复。"
+        )
+        raise RestoreVerificationError(
+            f"远端恢复命令已执行，但原密码登录验证失败（{verify_error}）；"
+            "已保留本地独占备份与临时私钥以防失联，请先人工确认后再决定是否重试「一键恢复解锁」",
+            remote=res,
+            verify_error=verify_error,
+            original_password=original_password,
+            temp_key_path=temp_key_path,
+        )
     status_line = f"阶段 3/3：恢复完成（公钥{ak_msg}{src_note}，密码恢复方式 {res.get('password_method')}{faillock_note}"
-    status_line += "，原密码登录验证通过）" if verified else (f"，验证提示：{verify_error}）" if verify_error else "）")
+    status_line += "，原密码登录验证通过）" if verified else "）"
     log(status_line)
 
     return {
