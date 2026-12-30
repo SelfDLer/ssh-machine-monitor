@@ -261,6 +261,27 @@ def _win_is_cloaked(hwnd):
     return False
 
 
+def _win_visible_window_rect(hwnd):
+    if not IS_WINDOWS or not hwnd:
+        return None
+    try:
+        dwmapi = ctypes.windll.dwmapi
+        rc = wintypes.RECT()
+        # DWMWA_EXTENDED_FRAME_BOUNDS = 9 returns true visible bounds without invisible Win11 shadow frame.
+        if dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(rc), ctypes.sizeof(rc)) == 0:
+            return (rc.left, rc.top, rc.right, rc.bottom)
+    except Exception:
+        pass
+    try:
+        user32 = ctypes.windll.user32
+        rc = wintypes.RECT()
+        if user32.GetWindowRect(hwnd, ctypes.byref(rc)):
+            return (rc.left, rc.top, rc.right, rc.bottom)
+    except Exception:
+        pass
+    return None
+
+
 def _query_win_taskbar_slot(screen_w, screen_h, width, height, own_hwnds=()):
     """Query live Win32 Shell_TrayWnd / TrayNotifyWnd geometry and fullscreen foreground state."""
     if not IS_WINDOWS:
@@ -289,20 +310,29 @@ def _query_win_taskbar_slot(screen_w, screen_h, width, height, own_hwnds=()):
             if user32.GetWindowRect(rebar, ctypes.byref(rc_rebar)):
                 rebar_rect = (rc_rebar.left, rc_rebar.top, rc_rebar.right, rc_rebar.bottom)
 
-        # Check whether a real non-shell visible foreground window covers the entire primary screen.
+        # Check whether a true (non-maximized) visible non-shell foreground window covers the entire screen
+        # including the taskbar area (e.g. F11 / video / presentation fullscreen).
         fullscreen = False
         fg = user32.GetForegroundWindow()
-        if fg and fg != tray and fg not in own_hwnds and user32.IsWindowVisible(fg) and not _win_is_cloaked(fg):
+        if (
+            fg
+            and fg != tray
+            and fg not in own_hwnds
+            and user32.IsWindowVisible(fg)
+            and not user32.IsZoomed(fg)
+            and not _win_is_cloaked(fg)
+        ):
             buf = ctypes.create_unicode_buffer(128)
             user32.GetClassNameW(fg, buf, 128)
             if buf.value not in _SHELL_IGNORE_CLASSES and _win_process_exe_name(fg) not in _SHELL_IGNORE_EXES:
-                rc_fg = wintypes.RECT()
-                if user32.GetWindowRect(fg, ctypes.byref(rc_fg)):
+                fg_rect = _win_visible_window_rect(fg)
+                if fg_rect is not None:
+                    fl, ft, fr, fb = fg_rect
                     if (
-                        rc_fg.left <= 2
-                        and rc_fg.top <= 2
-                        and rc_fg.right >= screen_w - 2
-                        and rc_fg.bottom >= screen_h - 2
+                        fl <= 2
+                        and ft <= 2
+                        and fr >= screen_w - 2
+                        and fb >= screen_h - 2
                     ):
                         fullscreen = True
 
@@ -336,7 +366,7 @@ def _win_detach_owner_and_toolwindow(widget):
         pass
 
 
-def _win_topmost_noactivate(widget, x, y, w, h):
+def _win_topmost_noactivate(widget, x, y, w, h, move=True, show=False):
     if not IS_WINDOWS or widget is None:
         return
     try:
@@ -349,8 +379,13 @@ def _win_topmost_noactivate(widget, x, y, w, h):
         user32.SetWindowPos.restype = wintypes.BOOL
         wid = widget.winfo_id()
         hwnd = user32.GetAncestor(wid, 2) or wid  # GA_ROOT = 2
-        # HWND_TOPMOST = -1; SWP_NOACTIVATE (0x0010) | SWP_NOOWNERZORDER (0x0200) | SWP_SHOWWINDOW (0x0040)
-        user32.SetWindowPos(hwnd, ctypes.c_void_p(-1), int(x), int(y), int(w), int(h), 0x0010 | 0x0200 | 0x0040)
+        # SWP_NOACTIVATE (0x0010) | SWP_NOOWNERZORDER (0x0200); avoid SWP_SHOWWINDOW/move churn when unchanged.
+        flags = 0x0010 | 0x0200
+        if not move:
+            flags |= 0x0001 | 0x0002  # SWP_NOSIZE | SWP_NOMOVE
+        if show:
+            flags |= 0x0040  # SWP_SHOWWINDOW
+        user32.SetWindowPos(hwnd, ctypes.c_void_p(-1), int(x), int(y), int(w), int(h), flags)
     except Exception:
         pass
 
@@ -374,6 +409,8 @@ class FloatingWidgetMixin:
         self._floating_last_snapshot = None
         self._floating_taskbar_slot = None
         self._floating_hidden_by_fullscreen = False
+        self._floating_fullscreen_hits = 0
+        self._floating_last_geom = None
         self._tray_queue = queue.Queue()
         self._tray_icon = None
         self._closing = False
@@ -630,6 +667,8 @@ class FloatingWidgetMixin:
 
         self._floating_prev_idle = None
         self._floating_hidden_by_fullscreen = False
+        self._floating_fullscreen_hits = 0
+        self._floating_last_geom = None
         self._update_floating_widget(trigger_pulse=False)
         win.update_idletasks()
         _win_detach_owner_and_toolwindow(win)
@@ -717,7 +756,11 @@ class FloatingWidgetMixin:
         )
         self._floating_taskbar_slot = slot
         if fullscreen or slot is None:
-            if not self._floating_hidden_by_fullscreen and not show:
+            if slot is None:
+                self._floating_fullscreen_hits = 2
+            else:
+                self._floating_fullscreen_hits = getattr(self, "_floating_fullscreen_hits", 0) + 1
+            if self._floating_fullscreen_hits >= 2 and not self._floating_hidden_by_fullscreen and not show:
                 self._floating_hidden_by_fullscreen = True
                 self._hide_floating_popup()
                 try:
@@ -726,13 +769,23 @@ class FloatingWidgetMixin:
                     pass
             return False
 
+        self._floating_fullscreen_hits = 0
         x, y, _tray_top, _tray_bottom = slot
+        geom = (int(x), int(y), int(self._floating_width), int(_PILL_HEIGHT))
         try:
-            win.geometry(f"{self._floating_width}x{_PILL_HEIGHT}+{x}+{y}")
-            if show or self._floating_hidden_by_fullscreen or win.state() == "withdrawn":
+            need_show = show or self._floating_hidden_by_fullscreen or win.state() == "withdrawn"
+            geom_changed = geom != getattr(self, "_floating_last_geom", None)
+            if geom_changed or need_show:
+                win.geometry(f"{self._floating_width}x{_PILL_HEIGHT}+{x}+{y}")
+                self._floating_last_geom = geom
+            if need_show:
                 win.deiconify()
                 self._floating_hidden_by_fullscreen = False
-            _win_topmost_noactivate(win, x, y, self._floating_width, _PILL_HEIGHT)
+            _win_topmost_noactivate(
+                win, x, y, self._floating_width, _PILL_HEIGHT,
+                move=(geom_changed or need_show),
+                show=need_show,
+            )
             if self._floating_popup is not None and self._floating_popup.winfo_exists() and self._floating_popup.state() != "withdrawn":
                 self._floating_popup.lift()
         except tk.TclError:
@@ -747,7 +800,7 @@ class FloatingWidgetMixin:
                 pass
             self._floating_dock_after_id = None
         if self.is_floating_open() and self._is_taskbar_dock_mode():
-            self._floating_dock_after_id = self.root.after(450, self._on_taskbar_dock_tick)
+            self._floating_dock_after_id = self.root.after(250, self._on_taskbar_dock_tick)
 
     def _on_taskbar_dock_tick(self):
         self._floating_dock_after_id = None

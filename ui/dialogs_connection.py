@@ -62,7 +62,11 @@ class ConnectionInfoMixin:
             if row.get("groups"):
                 lines.append(f"  所属分组：{self.format_groups(row)}")
 
-            is_confirmed_locked = bool(info) and (info.get("state") == "locked" or bool(info.get("credentials_active")))
+            is_confirmed_locked = (
+                bool(info)
+                and info.get("state") != "restore_unverified"
+                and (info.get("state") == "locked" or bool(info.get("credentials_active")))
+            )
             if is_confirmed_locked:
                 pw_label = "临时密码"
                 effective_pw = self._effective_display_password(row)
@@ -194,8 +198,10 @@ class ConnectionInfoMixin:
 
         if single:
             single_info = rows[0].get("exclusive") or {}
-            single_confirmed = bool(single_info) and (
-                single_info.get("state") == "locked" or bool(single_info.get("credentials_active"))
+            single_confirmed = (
+                bool(single_info)
+                and single_info.get("state") != "restore_unverified"
+                and (single_info.get("state") == "locked" or bool(single_info.get("credentials_active")))
             )
             if single_confirmed:
                 pw_label = "复制临时密码"
@@ -284,15 +290,32 @@ class ConnectionInfoMixin:
         ttk.Button(bottom_row, text="关闭", command=dialog.destroy).pack(side="right", padx=(8, 0))
 
         full_label = "复制连接信息（含密码）"
-        copy_full_btn = ttk.Button(bottom_row, text=full_label, style="Primary.TButton")
-        copy_full_btn.configure(
-            command=lambda: self._copy_to_clipboard(
-                self._build_connection_info_text(rows, reveal_password=True),
+        captured_full_text = self._build_connection_info_text(rows, reveal_password=True)
+        captured_states = [
+            ((r.get("exclusive") or {}).get("state") if r.get("exclusive") else None)
+            for r in rows
+        ]
+
+        def copy_full_info():
+            current_states = [
+                ((r.get("exclusive") or {}).get("state") if r.get("exclusive") else None)
+                for r in rows
+            ]
+            if current_states != captured_states:
+                messagebox.showinfo(
+                    "独占状态已变更",
+                    "所选机器的独占/恢复状态已发生变化，为避免复制与窗口显示不一致的凭据或泄露原密码，请关闭后重新打开「连接与凭据」。",
+                    parent=dialog,
+                )
+                return
+            self._copy_to_clipboard(
+                captured_full_text,
                 parent=dialog,
                 button=copy_full_btn,
                 original_label=full_label,
             )
-        )
+
+        copy_full_btn = ttk.Button(bottom_row, text=full_label, style="Primary.TButton", command=copy_full_info)
         copy_full_btn.pack(side="right")
 
         dialog.bind("<Escape>", lambda _e: dialog.destroy())

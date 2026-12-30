@@ -164,9 +164,11 @@ class ExclusiveDialogsMixin:
                 return
             cleanup_flag = bool(cleanup_var.get())
             formatted_at = exclusive.format_restore_time_full(iso_target)
+            saved_count = 0
+            skipped_count = 0
             for ident in eligible:
                 row = self.targets.get(ident)
-                if row and row.get("exclusive"):
+                if row and (row.get("exclusive") or {}).get("state") == "locked":
                     row["exclusive"]["auto_restore_at"] = iso_target
                     row["exclusive"]["auto_restore_cleanup_key"] = cleanup_flag
                     row.pop("auto_restore_missed", None)
@@ -174,11 +176,28 @@ class ExclusiveDialogsMixin:
                     row.pop("auto_restore_attempts", None)
                     row.pop("auto_restore_retry_at", None)
                     audit_log.write("定时恢复", f"已设置定时自动恢复：{formatted_at}", target=row["target"])
+                    saved_count += 1
+                else:
+                    skipped_count += 1
+            if not saved_count:
+                messagebox.showwarning(
+                    "状态已变更",
+                    "目标机器当前已不再处于已确认的独占锁定状态，未写入定时恢复计划。",
+                    parent=dialog,
+                )
+                dialog.destroy()
+                return
             self._last_schedule_notice = ""
             self.persist()
             self._sync_sleep_prevention()
             self.refresh_overview()
             self.render()
+            if skipped_count:
+                messagebox.showinfo(
+                    "部分机器已跳过",
+                    f"已为 {saved_count} 台已锁定机器保存定时恢复；另有 {skipped_count} 台因状态已变更而跳过。",
+                    parent=dialog,
+                )
             dialog.destroy()
 
         ttk.Button(
@@ -567,9 +586,15 @@ class ExclusiveDialogsMixin:
                     if not lock_ack["persisted"]:
                         pending.put((
                             "log",
-                            f"{address}  ⚠ 最终锁定状态落盘失败（暂存备份与定时计划此前已落盘，本次会话内仍保持已锁定状态，请检查本地磁盘权限）",
+                            f"{address}  ⚠ 最终锁定状态落盘失败（本地暂存备份未包含定时恢复计划，重启后定时将不会生效；请检查本地磁盘权限后重新设置定时恢复）",
                             "warn",
                         ))
+                        audit_log.write(
+                            "独占锁定",
+                            "锁定已生效但最终状态与定时恢复计划落盘失败（重启后定时不会生效）",
+                            level="WARN",
+                            target=row_snapshot["target"],
+                        )
                     if outcome.get("kick_error"):
                         kick_warn_count += 1
                         pending.put((

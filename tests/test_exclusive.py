@@ -1785,6 +1785,21 @@ class HighRiskSecurityRegressionTests(unittest.TestCase):
                 info_txt = app._build_connection_info_text([app.targets["2"]], reveal_password=True)
                 self.assertIn("备份原密码：orig4", info_txt)
                 self.assertIn("恢复验登异常：orig pw rejected", info_txt)
+                # Legacy restore_unverified record with stale credentials_active=True must also show original password & error.
+                legacy_unverified = {
+                    "target": ("10.0.0.4", 22, "root"),
+                    "password": "temp4",
+                    "exclusive": {
+                        "state": "restore_unverified",
+                        "credentials_active": True,
+                        "original_password": "orig4",
+                        "temp_password": "temp4",
+                        "restore_verify_error": "legacy err",
+                    },
+                }
+                legacy_txt = app._build_connection_info_text([legacy_unverified], reveal_password=True)
+                self.assertIn("备份原密码：orig4", legacy_txt)
+                self.assertIn("恢复验登异常：legacy err", legacy_txt)
                 app.table.selection_set("2")
                 app.render()
                 self.assertEqual(str(app.operation_popup.entrycget("设置定时恢复…", "state")), "disabled")

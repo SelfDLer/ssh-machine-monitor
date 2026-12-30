@@ -244,6 +244,30 @@ class FloatingWidgetTests(unittest.TestCase):
                 ]
                 self.assertNotIn("HWND_MESSAGE", "\n".join(run_code_lines))
 
+                # Fullscreen hide requires 2 consecutive hits (debounces single-frame app launch flicker)
+                # and unchanged dock geometry avoids redundant win.geometry() redraws.
+                app._ui_prefs["floating_dock"] = "taskbar"
+                with patch.object(floating_widget, "IS_WINDOWS", True), \
+                        patch.object(floating_widget, "_win_topmost_noactivate") as topmost_mock:
+                    with patch.object(floating_widget, "_query_win_taskbar_slot", return_value=((1200, 1038, 1032, 1080), False)):
+                        self.assertTrue(app._apply_taskbar_dock_position(show=True))
+                        self.assertTrue(topmost_mock.call_args.kwargs["move"])
+                        self.assertTrue(app._apply_taskbar_dock_position(show=False))
+                        self.assertFalse(topmost_mock.call_args.kwargs["move"])
+                        self.assertFalse(topmost_mock.call_args.kwargs["show"])
+                    # Single transient fullscreen frame must NOT hide the capsule!
+                    with patch.object(floating_widget, "_query_win_taskbar_slot", return_value=((1200, 1038, 1032, 1080), True)):
+                        app._apply_taskbar_dock_position(show=False)
+                        self.assertFalse(app._floating_hidden_by_fullscreen)
+                        # Second consecutive fullscreen frame hides cleanly.
+                        app._apply_taskbar_dock_position(show=False)
+                        self.assertTrue(app._floating_hidden_by_fullscreen)
+                    # Leaving fullscreen restores capsule cleanly.
+                    with patch.object(floating_widget, "_query_win_taskbar_slot", return_value=((1200, 1038, 1032, 1080), False)):
+                        self.assertTrue(app._apply_taskbar_dock_position(show=False))
+                        self.assertFalse(app._floating_hidden_by_fullscreen)
+                app._ui_prefs["floating_dock"] = "float"
+
                 # Close floating capsule restores button label and cleans up popup.
                 app.close_floating_widget(restore_main=False, persist=False)
                 self.assertFalse(app.is_floating_open())
