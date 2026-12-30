@@ -8,7 +8,7 @@ from tkinter import font as tkfont
 from tkinter import ttk
 import zlib
 
-from core import audit_log, storage
+from core import audit_log, platform_utils, storage
 from core.platform_utils import IS_MACOS, IS_WINDOWS, UI_FONT
 from ui.tray_icon import WindowsTrayIcon
 
@@ -27,6 +27,24 @@ _SHELL_IGNORE_CLASSES = {
     "NotifyIconOverflowWindow",
     "TopLevelWindowForOverflowXamlIsland",
     "Xaml_WindowedPopupClass",
+    "XamlExplorerHostIslandWindow",
+    "Windows.UI.Core.CoreWindow",
+    "Windows.UI.Composition.DesktopWindowContentBridge",
+    "Shell_InputSwitchTopLevelWindow",
+    "ForegroundStaging",
+    "MultitaskingViewFrame",
+    "ApplicationManager_DesktopShellWindow",
+    "ImmersiveLauncher",
+}
+_SHELL_IGNORE_EXES = {
+    "explorer.exe",
+    "shellexperiencehost.exe",
+    "startmenuexperiencehost.exe",
+    "searchhost.exe",
+    "searchapp.exe",
+    "textinputhost.exe",
+    "shellhost.exe",
+    "lockapp.exe",
 }
 
 _THEMES = {
@@ -196,6 +214,53 @@ def compute_taskbar_dock_rect(tray_rect, notify_rect, rebar_rect, screen_w, scre
     return (int(x), int(y), int(tt), int(tb))
 
 
+def _win_process_exe_name(hwnd):
+    if not IS_WINDOWS or not hwnd:
+        return ""
+    try:
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return ""
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        hproc = kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not hproc:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(260)
+            size = wintypes.DWORD(260)
+            if kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(size)):
+                return buf.value.rsplit("\\", 1)[-1].lower()
+        finally:
+            kernel32.CloseHandle(hproc)
+    except Exception:
+        pass
+    return ""
+
+
+def _win_is_cloaked(hwnd):
+    if not IS_WINDOWS or not hwnd:
+        return False
+    try:
+        dwmapi = ctypes.windll.dwmapi
+        cloaked = wintypes.DWORD(0)
+        # DWMWA_CLOAKED = 14
+        if dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) == 0:
+            return bool(cloaked.value)
+    except Exception:
+        pass
+    return False
+
+
 def _query_win_taskbar_slot(screen_w, screen_h, width, height, own_hwnds=()):
     """Query live Win32 Shell_TrayWnd / TrayNotifyWnd geometry and fullscreen foreground state."""
     if not IS_WINDOWS:
@@ -224,13 +289,13 @@ def _query_win_taskbar_slot(screen_w, screen_h, width, height, own_hwnds=()):
             if user32.GetWindowRect(rebar, ctypes.byref(rc_rebar)):
                 rebar_rect = (rc_rebar.left, rc_rebar.top, rc_rebar.right, rc_rebar.bottom)
 
-        # Check whether another non-shell foreground window is covering the entire primary screen.
+        # Check whether a real non-shell visible foreground window covers the entire primary screen.
         fullscreen = False
         fg = user32.GetForegroundWindow()
-        if fg and fg != tray and fg not in own_hwnds:
+        if fg and fg != tray and fg not in own_hwnds and user32.IsWindowVisible(fg) and not _win_is_cloaked(fg):
             buf = ctypes.create_unicode_buffer(128)
             user32.GetClassNameW(fg, buf, 128)
-            if buf.value not in _SHELL_IGNORE_CLASSES:
+            if buf.value not in _SHELL_IGNORE_CLASSES and _win_process_exe_name(fg) not in _SHELL_IGNORE_EXES:
                 rc_fg = wintypes.RECT()
                 if user32.GetWindowRect(fg, ctypes.byref(rc_fg)):
                     if (
@@ -247,15 +312,45 @@ def _query_win_taskbar_slot(screen_w, screen_h, width, height, own_hwnds=()):
         return None, False
 
 
-def _win_topmost_noactivate(widget, x, y, w, h):
+def _win_detach_owner_and_toolwindow(widget):
+    """Detach floating capsule from main window owner so hiding main window to tray never drops the capsule."""
     if not IS_WINDOWS or widget is None:
         return
     try:
         user32 = ctypes.windll.user32
         wid = widget.winfo_id()
+        user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        user32.GetAncestor.restype = wintypes.HWND
+        hwnd = user32.GetAncestor(wid, 2) or wid
+        set_ptr = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+        get_ptr = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+        set_ptr.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+        set_ptr.restype = ctypes.c_ssize_t
+        get_ptr.argtypes = [wintypes.HWND, ctypes.c_int]
+        get_ptr.restype = ctypes.c_ssize_t
+        # GWLP_HWNDPARENT = -8 -> 0 detaches from root owner; GWL_EXSTYLE = -20 -> WS_EX_TOOLWINDOW (0x80)
+        set_ptr(hwnd, -8, 0)
+        ex_style = get_ptr(hwnd, -20)
+        set_ptr(hwnd, -20, (ex_style | 0x00000080) & ~0x00040000)
+    except Exception:
+        pass
+
+
+def _win_topmost_noactivate(widget, x, y, w, h):
+    if not IS_WINDOWS or widget is None:
+        return
+    try:
+        user32 = ctypes.windll.user32
+        user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        user32.GetAncestor.restype = wintypes.HWND
+        user32.SetWindowPos.argtypes = [
+            wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT
+        ]
+        user32.SetWindowPos.restype = wintypes.BOOL
+        wid = widget.winfo_id()
         hwnd = user32.GetAncestor(wid, 2) or wid  # GA_ROOT = 2
-        # HWND_TOPMOST = -1; SWP_NOACTIVATE (0x0010) | SWP_NOOWNERZORDER (0x0200)
-        user32.SetWindowPos(hwnd, -1, int(x), int(y), int(w), int(h), 0x0010 | 0x0200)
+        # HWND_TOPMOST = -1; SWP_NOACTIVATE (0x0010) | SWP_NOOWNERZORDER (0x0200) | SWP_SHOWWINDOW (0x0040)
+        user32.SetWindowPos(hwnd, ctypes.c_void_p(-1), int(x), int(y), int(w), int(h), 0x0010 | 0x0200 | 0x0040)
     except Exception:
         pass
 
@@ -295,10 +390,6 @@ class FloatingWidgetMixin:
         tray = WindowsTrayIcon(self._tray_queue)
         if tray.start():
             self._tray_icon = tray
-            try:
-                self.root.bind("<Unmap>", self._on_root_unmap, add="+")
-            except tk.TclError:
-                pass
             self._sync_tray_icon()
             return True
         return False
@@ -331,8 +422,8 @@ class FloatingWidgetMixin:
                 self.copy_idle_ips()
             elif action == "toggle_floating":
                 self.toggle_floating_widget()
-            elif action == "toggle_min_to_tray":
-                self._toggle_minimize_to_tray()
+            elif action == "toggle_close_to_tray":
+                self._toggle_close_to_tray()
             elif action == "exit":
                 self.on_close()
                 return True
@@ -367,35 +458,19 @@ class FloatingWidgetMixin:
             status_key=status_key,
             idle_count=idle_n,
             floating_open=self.is_floating_open(),
-            minimize_to_tray=bool(self._ui_prefs.get("minimize_to_tray", True)),
+            close_to_tray=bool(self._ui_prefs.get("close_to_tray", True)),
         )
 
-    def _toggle_minimize_to_tray(self):
-        self._ui_prefs["minimize_to_tray"] = not bool(self._ui_prefs.get("minimize_to_tray", True))
+    def _toggle_close_to_tray(self):
+        self._ui_prefs["close_to_tray"] = not bool(self._ui_prefs.get("close_to_tray", True))
         self._persist_ui_prefs()
         self._sync_tray_icon()
 
-    def _on_root_unmap(self, event):
-        if event.widget is not self.root or getattr(self, "_closing", False):
+    def on_window_close_request(self):
+        if self._tray_active() and self._ui_prefs.get("close_to_tray", True):
+            self._hide_main_to_tray()
             return
-        if not self._tray_active() or not self._ui_prefs.get("minimize_to_tray", True):
-            return
-        try:
-            if self.root.state() == "iconic":
-                self.root.after(15, self._finish_minimize_to_tray)
-        except tk.TclError:
-            pass
-
-    def _finish_minimize_to_tray(self):
-        if getattr(self, "_closing", False):
-            return
-        if not self._tray_active() or not self._ui_prefs.get("minimize_to_tray", True):
-            return
-        try:
-            if self.root.winfo_exists() and self.root.state() == "iconic":
-                self.root.withdraw()
-        except tk.TclError:
-            pass
+        self.on_close()
 
     def _hide_main_to_tray(self):
         if not self._tray_active() and not self.is_floating_open():
@@ -404,6 +479,8 @@ class FloatingWidgetMixin:
             self.root.withdraw()
         except tk.TclError:
             pass
+        if self._is_taskbar_dock_mode() and self.is_floating_open():
+            self.root.after(40, lambda: self._apply_taskbar_dock_position(show=True))
 
     def _is_taskbar_dock_mode(self):
         return IS_WINDOWS and self._ui_prefs.get("floating_dock") == "taskbar"
@@ -554,6 +631,8 @@ class FloatingWidgetMixin:
         self._floating_prev_idle = None
         self._floating_hidden_by_fullscreen = False
         self._update_floating_widget(trigger_pulse=False)
+        win.update_idletasks()
+        _win_detach_owner_and_toolwindow(win)
 
         placed_in_taskbar = False
         if self._is_taskbar_dock_mode():
@@ -668,7 +747,7 @@ class FloatingWidgetMixin:
                 pass
             self._floating_dock_after_id = None
         if self.is_floating_open() and self._is_taskbar_dock_mode():
-            self._floating_dock_after_id = self.root.after(900, self._on_taskbar_dock_tick)
+            self._floating_dock_after_id = self.root.after(450, self._on_taskbar_dock_tick)
 
     def _on_taskbar_dock_tick(self):
         self._floating_dock_after_id = None
@@ -721,6 +800,7 @@ class FloatingWidgetMixin:
                 self.root.state("normal")
             self.root.lift()
             self.root.focus_force()
+            platform_utils.bring_window_to_front(self.root)
         except tk.TclError:
             pass
 
@@ -731,8 +811,8 @@ class FloatingWidgetMixin:
             state = self.root.state()
             if state in ("withdrawn", "iconic"):
                 self._show_main_window()
-            elif self._tray_active() and self._ui_prefs.get("minimize_to_tray", True):
-                self.root.withdraw()
+            elif self._tray_active() and self._ui_prefs.get("close_to_tray", True):
+                self._hide_main_to_tray()
             else:
                 self.root.iconify()
         except tk.TclError:
@@ -1392,8 +1472,8 @@ class FloatingWidgetMixin:
         alert_mark = "✓ " if self._ui_prefs.get("floating_alert", True) else "   "
         menu.add_command(label=f"{alert_mark}出现空闲机器时闪烁提醒", command=self._toggle_floating_alert)
         if self._tray_active():
-            min_mark = "✓ " if self._ui_prefs.get("minimize_to_tray", True) else "   "
-            menu.add_command(label=f"{min_mark}最小化时隐藏到托盘（^）", command=self._toggle_minimize_to_tray)
+            close_mark = "✓ " if self._ui_prefs.get("close_to_tray", True) else "   "
+            menu.add_command(label=f"{close_mark}点关闭 (×) 时隐藏到托盘（^）", command=self._toggle_close_to_tray)
         if not self._is_taskbar_dock_mode():
             menu.add_command(label="重置停靠位置（右下角）", command=self._reset_floating_position)
         menu.add_separator()

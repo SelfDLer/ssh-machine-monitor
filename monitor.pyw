@@ -52,8 +52,9 @@ class Monitor(
 ):
     TERMINAL_MENU_LABEL = TERMINAL_MENU_LABEL
 
-    def __init__(self, root):
+    def __init__(self, root, activation_handle=None):
         self.root = root
+        self._activation_handle = activation_handle
         root.title("Ascend 机器监控 v0.11.5")
         root.minsize(960, 620)
         root.configure(bg="#f3f6fa")
@@ -70,7 +71,7 @@ class Monitor(
         if self._ui_prefs.get("floating_enabled"):
             self.open_floating_widget(persist=False)
         audit_log.write("系统", f"启动 Ascend 机器监控 v0.11.5（已载入 {len(self.targets)} 台机器，当前分组：{self.active_group}）")
-        root.protocol("WM_DELETE_WINDOW", self.on_close)
+        root.protocol("WM_DELETE_WINDOW", self.on_window_close_request)
         if has_missed_schedules:
             root.after(450, self._notify_missed_schedules)
         root.after(100, self.tick)
@@ -485,6 +486,9 @@ class Monitor(
             self._sleep_prevented = False
         self.close_floating_widget(restore_main=False, persist=False)
         self._stop_tray_icon()
+        if getattr(self, "_activation_handle", None):
+            platform_utils.close_activation_signal(self._activation_handle)
+            self._activation_handle = None
         self._close_all_sessions()
         audit_log.write("系统", "正常关闭程序并释放全部 SSH 长连接")
         self.root.destroy()
@@ -1613,6 +1617,8 @@ class Monitor(
                 self.events.put((ident, status, key, pause, resources, resource_status, generation))
 
     def tick(self):
+        if platform_utils.poll_activation_signal(getattr(self, "_activation_handle", None)):
+            self._show_main_window()
         if self._drain_tray_actions():
             return
         self._drain_auto_restore_events()
@@ -1782,6 +1788,8 @@ if __name__ == "__main__":
         sys.exit(0)
     mutex_handle = acquire_single_instance_lock()
     if mutex_handle is False:
+        if platform_utils.signal_existing_instance():
+            sys.exit(0)
         temp_root = tk.Tk()
         temp_root.withdraw()
         messagebox.showwarning(
@@ -1791,9 +1799,11 @@ if __name__ == "__main__":
         )
         temp_root.destroy()
     else:
+        activation_handle = platform_utils.create_activation_signal()
         try:
             window = tk.Tk()
-            Monitor(window)
+            Monitor(window, activation_handle=activation_handle)
             window.mainloop()
         finally:
+            platform_utils.close_activation_signal(activation_handle)
             release_single_instance_lock(mutex_handle)

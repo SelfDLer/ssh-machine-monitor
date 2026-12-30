@@ -48,7 +48,7 @@ if IS_WINDOWS:
     CMD_SHOW = 1001
     CMD_COPY_IDLE = 1002
     CMD_TOGGLE_FLOATING = 1003
-    CMD_TOGGLE_MIN_TRAY = 1004
+    CMD_TOGGLE_CLOSE_TRAY = 1004
     CMD_EXIT = 1005
 
     WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, WPARAM, LPARAM)
@@ -291,7 +291,7 @@ class WindowsTrayIcon:
             "status_key": "unknown",
             "idle_count": 0,
             "floating_open": False,
-            "minimize_to_tray": True,
+            "close_to_tray": True,
         }
         self._thread = None
         self._hwnd = None
@@ -315,7 +315,7 @@ class WindowsTrayIcon:
         self._ready.wait(timeout=1.5)
         return self.active
 
-    def update(self, tooltip=None, status_key=None, idle_count=None, floating_open=None, minimize_to_tray=None):
+    def update(self, tooltip=None, status_key=None, idle_count=None, floating_open=None, close_to_tray=None):
         if not IS_WINDOWS:
             return
         with self._lock:
@@ -330,8 +330,8 @@ class WindowsTrayIcon:
                 self._state["idle_count"] = max(0, int(idle_count))
             if floating_open is not None:
                 self._state["floating_open"] = bool(floating_open)
-            if minimize_to_tray is not None:
-                self._state["minimize_to_tray"] = bool(minimize_to_tray)
+            if close_to_tray is not None:
+                self._state["close_to_tray"] = bool(close_to_tray)
             hwnd = self._hwnd
         if changed and hwnd:
             try:
@@ -384,7 +384,7 @@ class WindowsTrayIcon:
         with self._lock:
             idle_n = self._state["idle_count"]
             floating_open = self._state["floating_open"]
-            min_to_tray = self._state["minimize_to_tray"]
+            close_to_tray = self._state["close_to_tray"]
 
         hmenu = _user32.CreatePopupMenu()
         if not hmenu:
@@ -399,8 +399,8 @@ class WindowsTrayIcon:
                 _user32.AppendMenuW(hmenu, MF_STRING | MF_GRAYED, CMD_COPY_IDLE, "暂无空闲 IP 可复制")
             float_label = "关闭悬浮状态胶囊" if floating_open else "开启悬浮状态胶囊"
             _user32.AppendMenuW(hmenu, MF_STRING, CMD_TOGGLE_FLOATING, float_label)
-            min_flags = MF_STRING | (MF_CHECKED if min_to_tray else 0)
-            _user32.AppendMenuW(hmenu, min_flags, CMD_TOGGLE_MIN_TRAY, "最小化时隐藏到托盘")
+            close_flags = MF_STRING | (MF_CHECKED if close_to_tray else 0)
+            _user32.AppendMenuW(hmenu, close_flags, CMD_TOGGLE_CLOSE_TRAY, "点关闭 (×) 时隐藏到托盘")
             _user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
             _user32.AppendMenuW(hmenu, MF_STRING, CMD_EXIT, "退出监控程序")
 
@@ -423,8 +423,8 @@ class WindowsTrayIcon:
                 self.action_queue.put("copy_idle_ips")
             elif cmd == CMD_TOGGLE_FLOATING:
                 self.action_queue.put("toggle_floating")
-            elif cmd == CMD_TOGGLE_MIN_TRAY:
-                self.action_queue.put("toggle_min_to_tray")
+            elif cmd == CMD_TOGGLE_CLOSE_TRAY:
+                self.action_queue.put("toggle_close_to_tray")
             elif cmd == CMD_EXIT:
                 self.action_queue.put("exit")
         finally:

@@ -6,7 +6,7 @@ import tkinter as tk
 import unittest
 from unittest.mock import Mock, patch
 
-from core import storage
+from core import platform_utils, storage
 from ui import floating_widget, tray_icon
 
 
@@ -24,7 +24,7 @@ class FloatingWidgetTests(unittest.TestCase):
                     "floating_y": 680,
                     "floating_alert": False,
                     "floating_scope": "common",
-                    "minimize_to_tray": False,
+                    "close_to_tray": False,
                 },
                 path=pref_path,
             )
@@ -34,7 +34,7 @@ class FloatingWidgetTests(unittest.TestCase):
             self.assertEqual((loaded["floating_x"], loaded["floating_y"]), (1240, 680))
             self.assertFalse(loaded["floating_alert"])
             self.assertEqual(loaded["floating_scope"], "common")
-            self.assertFalse(loaded["minimize_to_tray"])
+            self.assertFalse(loaded["close_to_tray"])
 
             # Invalid scope/dock/coords fall back cleanly.
             pref_path.write_text(
@@ -183,12 +183,41 @@ class FloatingWidgetTests(unittest.TestCase):
                     self.assertEqual(copied[-1], "10.0.1.1")
                     app._floating_copy_ip("10.0.1.2")
                     self.assertEqual(copied[-1], "10.0.1.2")
-                    # Tray action queue dispatches copy_idle_ips & toggle_min_to_tray on Tk thread.
+                    # Tray action queue dispatches copy_idle_ips & toggle_close_to_tray on Tk thread.
                     app._tray_queue.put("copy_idle_ips")
-                    app._tray_queue.put("toggle_min_to_tray")
-                    orig_min = app._ui_prefs["minimize_to_tray"]
+                    app._tray_queue.put("toggle_close_to_tray")
+                    orig_close = app._ui_prefs["close_to_tray"]
                     self.assertFalse(app._drain_tray_actions())
-                    self.assertEqual(app._ui_prefs["minimize_to_tray"], not orig_min)
+                    self.assertEqual(app._ui_prefs["close_to_tray"], not orig_close)
+
+                # Close request hides to tray when tray active & close_to_tray=True, otherwise calls on_close.
+                app._ui_prefs["close_to_tray"] = True
+                with patch.object(app, "_tray_active", return_value=True), \
+                        patch.object(app, "_hide_main_to_tray") as hide_mock, \
+                        patch.object(app, "on_close") as close_mock:
+                    app.on_window_close_request()
+                    hide_mock.assert_called_once()
+                    close_mock.assert_not_called()
+
+                app._ui_prefs["close_to_tray"] = False
+                with patch.object(app, "_tray_active", return_value=True), \
+                        patch.object(app, "_hide_main_to_tray") as hide_mock, \
+                        patch.object(app, "on_close") as close_mock:
+                    app.on_window_close_request()
+                    hide_mock.assert_not_called()
+                    close_mock.assert_called_once()
+
+                # Single-instance activation event wakes up existing instance and auto-resets.
+                evt_name = f"Local\\AscendMonitorTestActivate_{id(self)}"
+                sig_handle = platform_utils.create_activation_signal(evt_name)
+                try:
+                    self.assertIsNotNone(sig_handle)
+                    self.assertFalse(platform_utils.poll_activation_signal(sig_handle))
+                    self.assertTrue(platform_utils.signal_existing_instance(evt_name))
+                    self.assertTrue(platform_utils.poll_activation_signal(sig_handle))
+                    self.assertFalse(platform_utils.poll_activation_signal(sig_handle))
+                finally:
+                    platform_utils.close_activation_signal(sig_handle)
 
                 # Tray PNG renderer produces valid PNG headers for every status badge.
                 for st in ("idle", "busy", "error", "unknown"):

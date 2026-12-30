@@ -18,9 +18,132 @@ MONO_FONT = "Consolas" if IS_WINDOWS else ("Menlo" if IS_MACOS else "DejaVu Sans
 TERMINAL_MENU_LABEL = "打开 PowerShell 登录" if IS_WINDOWS else "打开终端登录"
 
 ERROR_ALREADY_EXISTS = 183
+EVENT_MODIFY_STATE = 0x0002
+WAIT_OBJECT_0 = 0x00000000
+ASFW_ANY = 0xFFFFFFFF
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001
 _CAFFEINATE_PROC = None
+
+
+def _activation_file_path(name="Local\\AscendMachineMonitorActivate"):
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(name or "activate")).strip("._") or "activate"
+    return storage.app_data_dir() / f".{safe_name}.signal"
+
+
+def create_activation_signal(name="Local\\AscendMachineMonitorActivate"):
+    if os.name != "nt":
+        path = _activation_file_path(name)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.exists():
+                path.unlink()
+        except OSError:
+            pass
+        return path
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateEventW.restype = wintypes.HANDLE
+        handle = kernel32.CreateEventW(None, False, False, name)
+        return handle or None
+    except Exception:
+        return None
+
+
+def signal_existing_instance(name="Local\\AscendMachineMonitorActivate"):
+    if os.name != "nt":
+        path = _activation_file_path(name)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(str(os.getpid()), encoding="utf-8")
+            return True
+        except OSError:
+            return False
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.OpenEventW.restype = wintypes.HANDLE
+        kernel32.SetEvent.argtypes = [wintypes.HANDLE]
+        kernel32.SetEvent.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = kernel32.OpenEventW(EVENT_MODIFY_STATE, False, name)
+        if not handle:
+            return False
+        try:
+            try:
+                user32 = ctypes.WinDLL("user32", use_last_error=True)
+                user32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+                user32.AllowSetForegroundWindow.restype = wintypes.BOOL
+                user32.AllowSetForegroundWindow(ASFW_ANY)
+            except Exception:
+                pass
+            return bool(kernel32.SetEvent(handle))
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return False
+
+
+def poll_activation_signal(handle):
+    if not handle:
+        return False
+    if os.name != "nt":
+        path = Path(handle)
+        if not path.exists():
+            return False
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return True
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        return kernel32.WaitForSingleObject(handle, 0) == WAIT_OBJECT_0
+    except Exception:
+        return False
+
+
+def close_activation_signal(handle):
+    if not handle:
+        return
+    if os.name != "nt":
+        try:
+            path = Path(handle)
+            if path.exists():
+                path.unlink()
+        except OSError:
+            pass
+        return
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+
+
+def bring_window_to_front(tk_window):
+    if not IS_WINDOWS or tk_window is None:
+        return
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        user32.GetAncestor.restype = wintypes.HWND
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.ShowWindow.restype = wintypes.BOOL
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+        wid = tk_window.winfo_id()
+        hwnd = user32.GetAncestor(wid, 2) or wid  # GA_ROOT = 2
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        user32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
 
 
 def acquire_single_instance_lock(name="Local\\AscendMachineMonitorSingleInstance"):

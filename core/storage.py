@@ -288,7 +288,7 @@ def default_ui_prefs():
         "floating_y": None,
         "floating_alert": True,
         "floating_scope": "current",
-        "minimize_to_tray": os.name == "nt",
+        "close_to_tray": os.name == "nt",
     }
 
 
@@ -311,7 +311,7 @@ def load_ui_prefs(path=None):
         out["floating_alert"] = bool(data.get("floating_alert", True))
         scope = str(data.get("floating_scope") or "current")
         out["floating_scope"] = scope if scope in ("current", "common") else "current"
-        out["minimize_to_tray"] = bool(data.get("minimize_to_tray", defaults["minimize_to_tray"]))
+        out["close_to_tray"] = bool(data.get("close_to_tray", defaults["close_to_tray"]))
         return out
     except Exception:
         return defaults
@@ -329,7 +329,7 @@ def save_ui_prefs(prefs, path=None):
         clean["floating_alert"] = bool(prefs.get("floating_alert", True))
         scope = str(prefs.get("floating_scope") or "current")
         clean["floating_scope"] = scope if scope in ("current", "common") else "current"
-        clean["minimize_to_tray"] = bool(prefs.get("minimize_to_tray", clean["minimize_to_tray"]))
+        clean["close_to_tray"] = bool(prefs.get("close_to_tray", clean["close_to_tray"]))
     _write_json_atomic(ui_prefs_path(path), clean)
 
 
