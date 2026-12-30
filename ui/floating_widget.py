@@ -366,28 +366,194 @@ def _win_detach_owner_and_toolwindow(widget):
         pass
 
 
+def _win_capsule_hwnd(user32, widget):
+    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetAncestor.restype = wintypes.HWND
+    wid = widget.winfo_id()
+    return user32.GetAncestor(wid, 2) or wid  # GA_ROOT
+
+
+def _win_position_capsule(user32, hwnd, x=0, y=0, w=0, h=0, *, move=False, show=False):
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT
+    ]
+    user32.SetWindowPos.restype = wintypes.BOOL
+    flags = 0x0010 | 0x0200  # SWP_NOACTIVATE | SWP_NOOWNERZORDER
+    if not move:
+        flags |= 0x0001 | 0x0002  # SWP_NOSIZE | SWP_NOMOVE
+    if show:
+        flags |= 0x0040  # SWP_SHOWWINDOW
+    user32.SetWindowPos(hwnd, ctypes.c_void_p(-1), int(x), int(y), int(w), int(h), flags)
+
+
 def _win_topmost_noactivate(widget, x, y, w, h, move=True, show=False):
     if not IS_WINDOWS or widget is None:
         return
     try:
         user32 = ctypes.windll.user32
-        user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
-        user32.GetAncestor.restype = wintypes.HWND
-        user32.SetWindowPos.argtypes = [
-            wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT
-        ]
-        user32.SetWindowPos.restype = wintypes.BOOL
-        wid = widget.winfo_id()
-        hwnd = user32.GetAncestor(wid, 2) or wid  # GA_ROOT = 2
-        # SWP_NOACTIVATE (0x0010) | SWP_NOOWNERZORDER (0x0200); avoid SWP_SHOWWINDOW/move churn when unchanged.
-        flags = 0x0010 | 0x0200
-        if not move:
-            flags |= 0x0001 | 0x0002  # SWP_NOSIZE | SWP_NOMOVE
-        if show:
-            flags |= 0x0040  # SWP_SHOWWINDOW
-        user32.SetWindowPos(hwnd, ctypes.c_void_p(-1), int(x), int(y), int(w), int(h), flags)
+        hwnd = _win_capsule_hwnd(user32, widget)
+        _win_position_capsule(user32, hwnd, x, y, w, h, move=move, show=show)
     except Exception:
         pass
+
+
+def _win_restore_dock_order(user32, hwnd):
+    """Only raise a visible capsule when the taskbar covers its center."""
+    rect = wintypes.RECT()
+    if not user32.IsWindowVisible(hwnd) or not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return
+    center = wintypes.POINT((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
+    hit = user32.WindowFromPoint(center)
+    if not hit:
+        return
+    cover = user32.GetAncestor(hit, 2)
+    if cover and cover != hwnd and cover == user32.FindWindowW("Shell_TrayWnd", None):
+        _win_position_capsule(user32, hwnd)
+
+
+if IS_WINDOWS:
+    _dock_rechecks = {}
+
+    # Keep the callback alive even if a cancelled WM_TIMER was already queued.
+    @ctypes.WINFUNCTYPE(None, wintypes.HWND, wintypes.UINT, ctypes.c_size_t, wintypes.DWORD)
+    def _win_recheck_dock(_window, _message, timer_id, _time):
+        pending = _dock_rechecks.pop(timer_id, None)
+        if pending is not None:
+            user32, hwnd = pending
+            user32.KillTimer(None, timer_id)
+            _win_restore_dock_order(user32, hwnd)
+
+
+def _win_watch_taskbar(widget):
+    """Observe foreground changes on the Tk message thread while docked."""
+    if not IS_WINDOWS:
+        return None
+    try:
+        user32 = ctypes.WinDLL("user32")
+        hwnd = _win_capsule_hwnd(user32, widget)
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user32.WindowFromPoint.argtypes = [wintypes.POINT]
+        user32.WindowFromPoint.restype = wintypes.HWND
+        user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        user32.FindWindowW.restype = wintypes.HWND
+        user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, type(_win_recheck_dock)]
+        user32.SetTimer.restype = ctypes.c_size_t
+        user32.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
+        user32.UnhookWinEvent.argtypes = [wintypes.HANDLE]
+        event_proc = ctypes.WINFUNCTYPE(
+            None, wintypes.HANDLE, wintypes.DWORD, wintypes.HWND, wintypes.LONG,
+            wintypes.LONG, wintypes.DWORD, wintypes.DWORD,
+        )
+
+        @event_proc
+        def on_foreground(_hook, _event, window, _obj, _child, _thread, _time):
+            # No Tk calls, geometry changes or fullscreen samples from a native callback.
+            _win_restore_dock_order(user32, hwnd)
+            # Explorer can promote the taskbar just AFTER the foreground event.
+            if window and window == user32.FindWindowW("Shell_TrayWnd", None):
+                timer = user32.SetTimer(None, 0, 10, _win_recheck_dock)
+                if timer:
+                    _dock_rechecks[timer] = (user32, hwnd)
+
+        user32.SetWinEventHook.argtypes = [
+            wintypes.DWORD, wintypes.DWORD, wintypes.HMODULE, event_proc,
+            wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+        ]
+        user32.SetWinEventHook.restype = wintypes.HANDLE
+        foreground = 0x0003  # EVENT_SYSTEM_FOREGROUND
+        flags = 0x0002  # WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+        handle = user32.SetWinEventHook(foreground, foreground, None, on_foreground, 0, 0, flags)
+        if handle:
+            def stop(callback=on_foreground):  # Hold a strong reference until unhook.
+                user32.UnhookWinEvent(handle)
+                for timer, (_, target) in list(_dock_rechecks.items()):
+                    if target == hwnd:
+                        user32.KillTimer(None, timer)
+                        _dock_rechecks.pop(timer, None)
+            return stop
+    except (AttributeError, OSError, tk.TclError):
+        pass
+    return None  # The regular dock timer also repairs the Z order.
+
+
+def compute_context_menu_anchor(event_x, event_y, win_rect, taskbar_slot, screen_w, screen_h, is_docked):
+    """Return (x, y, bottom_align) placing the context menu cleanly outside the taskbar and capsule."""
+    wx, wy, ww, wh = [int(v) for v in win_rect]
+    x = int(event_x) if event_x is not None else wx
+    if is_docked and taskbar_slot and len(taskbar_slot) == 4:
+        sx, _sy, tray_top, tray_bottom = [int(v) for v in taskbar_slot]
+        x = max(8, min(sx, max(8, int(screen_w) - 8)))
+        if tray_top >= int(screen_h) // 2:
+            # Bottom taskbar: bottom edge of popup menu sits 4px above taskbar top edge.
+            return (x, max(8, tray_top - 4), True)
+        # Top taskbar: top edge of popup menu sits 4px below taskbar bottom edge.
+        return (x, min(int(screen_h) - 8, tray_bottom + 4), False)
+    # Free-floating mode: anchor outside the capsule so the menu never covers the capsule.
+    x = max(8, min(x, max(8, int(screen_w) - 8)))
+    if wy + wh // 2 >= int(screen_h) // 2:
+        return (x, max(8, wy - 4), True)
+    return (x, min(int(screen_h) - 8, wy + wh + 4), False)
+
+
+def _win_show_popup_menu(widget, menu_items, x, y, bottom_align=True):
+    """Show a native Win32 popup menu anchored cleanly with TPM_BOTTOMALIGN / TPM_TOPALIGN.
+
+    Returns (handled: bool, selected_cmd_id: int | None).
+    """
+    if not IS_WINDOWS or widget is None:
+        return False, None
+    try:
+        user32 = ctypes.WinDLL("user32")
+        hwnd = _win_capsule_hwnd(user32, widget)
+        if not hwnd:
+            return False, None
+
+        user32.CreatePopupMenu.argtypes = []
+        user32.CreatePopupMenu.restype = wintypes.HMENU
+        user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
+        user32.AppendMenuW.restype = wintypes.BOOL
+        user32.DestroyMenu.argtypes = [wintypes.HMENU]
+        user32.DestroyMenu.restype = wintypes.BOOL
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+        user32.TrackPopupMenu.argtypes = [
+            wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, wintypes.HWND, ctypes.c_void_p,
+        ]
+        user32.TrackPopupMenu.restype = wintypes.BOOL
+        user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t]
+        user32.PostMessageW.restype = wintypes.BOOL
+
+        hmenu = user32.CreatePopupMenu()
+        if not hmenu:
+            return False, None
+        try:
+            MF_STRING = 0x00000000
+            MF_GRAYED = 0x00000001
+            MF_CHECKED = 0x00000008
+            MF_SEPARATOR = 0x00000800
+            for item in menu_items:
+                if item is None:
+                    user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
+                    continue
+                flags = MF_STRING
+                if item.get("disabled"):
+                    flags |= MF_GRAYED
+                if item.get("checked"):
+                    flags |= MF_CHECKED
+                user32.AppendMenuW(hmenu, flags, int(item["id"]), str(item["label"]))
+
+            # TPM_LEFTALIGN (0x0000) | TPM_RIGHTBUTTON (0x0002) | TPM_NONOTIFY (0x0080) | TPM_RETURNCMD (0x0100)
+            tpm_flags = 0x0002 | 0x0080 | 0x0100 | (0x0020 if bottom_align else 0x0000)
+            user32.SetForegroundWindow(hwnd)
+            chosen = int(user32.TrackPopupMenu(hmenu, tpm_flags, int(x), int(y), 0, hwnd, None))
+            user32.PostMessageW(hwnd, 0x0000, 0, 0)  # WM_NULL per Microsoft Q135788
+            return True, (chosen if chosen > 0 else None)
+        finally:
+            user32.DestroyMenu(hmenu)
+    except Exception:
+        return False, None
 
 
 class FloatingWidgetMixin:
@@ -402,6 +568,7 @@ class FloatingWidgetMixin:
         self._floating_leave_after_id = None
         self._floating_pulse_after_id = None
         self._floating_dock_after_id = None
+        self._floating_dock_hook = None
         self._floating_pulse_remaining = 0
         self._floating_pulse_phase = False
         self._floating_prev_idle = None
@@ -605,6 +772,7 @@ class FloatingWidgetMixin:
         win = tk.Toplevel(self.root)
         win.withdraw()
         win.overrideredirect(True)
+        win.bind("<Destroy>", self._stop_taskbar_watch, add="+")
         try:
             win.attributes("-topmost", True)
         except tk.TclError:
@@ -699,10 +867,11 @@ class FloatingWidgetMixin:
         self._sync_floating_toggle_button()
         self._sync_tray_icon()
         if self._is_taskbar_dock_mode():
-            self._schedule_taskbar_dock_sync()
+            self._start_taskbar_watch()
         return win
 
     def close_floating_widget(self, restore_main=True, persist=True):
+        self._stop_taskbar_watch()
         self._cancel_floating_timers()
         self._hide_floating_popup()
         win = getattr(self, "_floating_win", None)
@@ -792,6 +961,18 @@ class FloatingWidgetMixin:
             return False
         return True
 
+    def _start_taskbar_watch(self):
+        if self._floating_dock_hook is None:
+            self._floating_dock_hook = _win_watch_taskbar(self._floating_win)
+        self._schedule_taskbar_dock_sync()
+
+    def _stop_taskbar_watch(self, event=None):
+        if event is not None and event.widget is not self._floating_win:
+            return
+        if self._floating_dock_hook is not None:
+            self._floating_dock_hook()
+            self._floating_dock_hook = None
+
     def _schedule_taskbar_dock_sync(self):
         if self._floating_dock_after_id:
             try:
@@ -822,8 +1003,9 @@ class FloatingWidgetMixin:
             pass
         if target == "taskbar":
             self._apply_taskbar_dock_position(show=True)
-            self._schedule_taskbar_dock_sync()
+            self._start_taskbar_watch()
         else:
+            self._stop_taskbar_watch()
             if self._floating_dock_after_id:
                 try:
                     self.root.after_cancel(self._floating_dock_after_id)
@@ -1480,63 +1662,133 @@ class FloatingWidgetMixin:
         if not self.is_floating_open() or self._floating_menu is None:
             return
         self._hide_floating_popup()
-        menu = self._floating_menu
-        menu.delete(0, tk.END)
+        if self._floating_hover_after_id:
+            try:
+                self.root.after_cancel(self._floating_hover_after_id)
+            except tk.TclError:
+                pass
+            self._floating_hover_after_id = None
+
         try:
             main_hidden = self.root.state() in ("withdrawn", "iconic")
         except tk.TclError:
             main_hidden = False
+
+        items = []
+        callbacks = {}
+
+        def add_item(label, command=None, disabled=False, checked=False):
+            cmd_id = len(callbacks) + 1
+            items.append({"id": cmd_id, "label": label, "disabled": disabled, "checked": checked})
+            if command is not None and not disabled:
+                callbacks[cmd_id] = command
+
+        def add_sep():
+            items.append(None)
+
         if main_hidden:
-            menu.add_command(label="显示主窗口", command=self._show_main_window)
+            add_item("显示主窗口", self._show_main_window)
         else:
             if self._tray_active():
-                menu.add_command(label="隐藏主窗口到系统托盘（^）", command=self._hide_main_to_tray)
+                add_item("隐藏主窗口到系统托盘（^）", self._hide_main_to_tray)
             else:
-                menu.add_command(label="收起主窗口到任务栏", command=self._toggle_main_window_visibility)
-                menu.add_command(label="隐藏主窗口（仅留悬浮窗）", command=self._hide_main_to_floating)
+                add_item("收起主窗口到任务栏", self._toggle_main_window_visibility)
+                add_item("隐藏主窗口（仅留悬浮窗）", self._hide_main_to_floating)
+
         snap = self._floating_last_snapshot or self._collect_floating_snapshot()
         idle_n = len(snap["idle"])
         if idle_n > 0:
-            menu.add_command(label=f"复制全部空闲 IP（{idle_n} 台）", command=self.copy_idle_ips)
+            add_item(f"复制全部空闲 IP（{idle_n} 台）", self.copy_idle_ips)
         else:
-            menu.add_command(label="暂无空闲 IP 可复制", state="disabled")
-        menu.add_separator()
+            add_item("暂无空闲 IP 可复制", disabled=True)
+        add_sep()
+
         if IS_WINDOWS:
             dock_mode = self._ui_prefs.get("floating_dock", "taskbar")
-            tb_mark = "● " if dock_mode == "taskbar" else "   "
-            fl_mark = "● " if dock_mode == "float" else "   "
-            menu.add_command(
-                label=f"{tb_mark}停靠任务栏（托盘左侧）",
-                command=lambda: self._set_floating_dock_mode("taskbar"),
+            add_item(
+                "停靠任务栏（托盘左侧）",
+                lambda: self._set_floating_dock_mode("taskbar"),
+                checked=(dock_mode == "taskbar"),
             )
-            menu.add_command(
-                label=f"{fl_mark}桌面自由悬浮",
-                command=lambda: self._set_floating_dock_mode("float"),
+            add_item(
+                "桌面自由悬浮",
+                lambda: self._set_floating_dock_mode("float"),
+                checked=(dock_mode != "taskbar"),
             )
-            menu.add_separator()
+            add_sep()
+
         scope = self._ui_prefs.get("floating_scope", "current")
-        cur_mark = "● " if scope == "current" else "   "
-        com_mark = "● " if scope == "common" else "   "
-        menu.add_command(
-            label=f"{cur_mark}统计范围：当前分组（{self.active_group}）",
-            command=lambda: self._set_floating_scope("current"),
+        add_item(
+            f"统计范围：当前分组（{self.active_group}）",
+            lambda: self._set_floating_scope("current"),
+            checked=(scope != "common"),
         )
-        menu.add_command(
-            label=f"{com_mark}统计范围：仅「常用」分组",
-            command=lambda: self._set_floating_scope("common"),
+        add_item(
+            "统计范围：仅「常用」分组",
+            lambda: self._set_floating_scope("common"),
+            checked=(scope == "common"),
         )
-        menu.add_separator()
-        alert_mark = "✓ " if self._ui_prefs.get("floating_alert", True) else "   "
-        menu.add_command(label=f"{alert_mark}出现空闲机器时闪烁提醒", command=self._toggle_floating_alert)
+        add_sep()
+
+        add_item(
+            "出现空闲机器时闪烁提醒",
+            self._toggle_floating_alert,
+            checked=bool(self._ui_prefs.get("floating_alert", True)),
+        )
         if self._tray_active():
-            close_mark = "✓ " if self._ui_prefs.get("close_to_tray", True) else "   "
-            menu.add_command(label=f"{close_mark}点关闭 (×) 时隐藏到托盘（^）", command=self._toggle_close_to_tray)
+            add_item(
+                "点关闭 (×) 时隐藏到托盘（^）",
+                self._toggle_close_to_tray,
+                checked=bool(self._ui_prefs.get("close_to_tray", True)),
+            )
         if not self._is_taskbar_dock_mode():
-            menu.add_command(label="重置停靠位置（右下角）", command=self._reset_floating_position)
-        menu.add_separator()
-        menu.add_command(label="关闭悬浮窗", command=lambda: self.close_floating_widget(restore_main=True, persist=True))
-        menu.add_command(label="退出监控程序", command=self.on_close)
+            add_item("重置停靠位置（右下角）", self._reset_floating_position)
+        add_sep()
+        add_item("关闭悬浮窗", lambda: self.close_floating_widget(restore_main=True, persist=True))
+        add_item("退出监控程序", self.on_close)
+
+        win = self._floating_win
         try:
-            menu.tk_popup(event.x_root, event.y_root)
+            win_rect = (win.winfo_rootx(), win.winfo_rooty(), win.winfo_width(), win.winfo_height())
+            screen_w = max(self.root.winfo_screenwidth(), 800)
+            screen_h = max(self.root.winfo_screenheight(), 600)
+        except tk.TclError:
+            win_rect = (event.x_root, event.y_root, self._floating_width, _PILL_HEIGHT)
+            screen_w, screen_h = 1920, 1080
+
+        mx, my, bottom_align = compute_context_menu_anchor(
+            event.x_root,
+            event.y_root,
+            win_rect,
+            self._floating_taskbar_slot,
+            screen_w,
+            screen_h,
+            is_docked=self._is_taskbar_dock_mode(),
+        )
+
+        if IS_WINDOWS:
+            handled, chosen = _win_show_popup_menu(win, items, mx, my, bottom_align=bottom_align)
+            if handled:
+                if chosen and chosen in callbacks:
+                    callbacks[chosen]()
+                return
+
+        menu = self._floating_menu
+        menu.delete(0, tk.END)
+        for item in items:
+            if item is None:
+                menu.add_separator()
+                continue
+            prefix = "✓ " if item["checked"] else ""
+            menu.add_command(
+                label=prefix + item["label"],
+                command=callbacks.get(item["id"]),
+                state="disabled" if item["disabled"] else "normal",
+            )
+        try:
+            menu.update_idletasks()
+            menu_h = menu.winfo_reqheight()
+            pop_y = max(8, my - menu_h) if bottom_align else my
+            menu.tk_popup(mx, pop_y)
         finally:
             menu.grab_release()
