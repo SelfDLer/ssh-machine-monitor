@@ -1,9 +1,11 @@
 import base64
 import ctypes
+from datetime import datetime
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -353,30 +355,102 @@ def save(rows, path=None):
     _write_json_atomic(path, data)
 
 
+class PartialLoadError(RuntimeError):
+    def __init__(self, message, rows=None, errors=None, backup_path=None):
+        super().__init__(message)
+        self.rows = list(rows or [])
+        self.errors = list(errors or [])
+        self.backup_path = backup_path
+
+
+def backup_corrupt_config(path=None):
+    source = Path(path) if path is not None else config_path()
+    if not source.exists():
+        return None
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup_path = source.with_name(f"{source.name}.corrupt.{stamp}.bak")
+    counter = 1
+    while backup_path.exists():
+        backup_path = source.with_name(f"{source.name}.corrupt.{stamp}.{counter}.bak")
+        counter += 1
+    shutil.copy2(source, backup_path)
+    if os.name != "nt":
+        try:
+            os.chmod(backup_path, 0o600)
+        except OSError:
+            pass
+    return backup_path
+
+
+def _safe_backup_corrupt_config(path):
+    try:
+        return backup_corrupt_config(path)
+    except Exception:
+        return None
+
+
 def load(path=None):
-    path = path or config_path()
+    path = Path(path) if path is not None else config_path()
     if not path.exists():
         return []
-    rows = json.loads(path.read_text(encoding="utf-8"))
-    for row in rows:
-        ip, port, user = row["target"]
-        import ipaddress
-        ipaddress.ip_address(ip)
-        if not isinstance(port, int) or not 1 <= port <= 65535 or not isinstance(user, str):
-            raise ValueError("保存的机器信息无效")
-        row["target"] = (ip, port, user)
-        row["password"] = protect(base64.b64decode(row["password"]), decrypt=True).decode()
-        row["groups"] = normalize_groups(row.get("groups"))
-        row["ssh_key_path"] = str(row.get("ssh_key_path") or "").strip()
-        row["auto_push_ssh_key"] = bool(row.get("auto_push_ssh_key", False)) if row["ssh_key_path"] else False
-        if row.get("exclusive"):
-            decoded = protect(base64.b64decode(row["exclusive"]), decrypt=True).decode("utf-8")
-            row["exclusive"] = json.loads(decoded)
-        else:
-            row["exclusive"] = None
-        row.pop("sudo_mode", None)
-        row.pop("sudo_password", None)
-        row["paused"] = bool(row.get("paused", False))
-        row["failures"] = max(0, int(row.get("failures", 0)))
-        row["due"] = float("inf") if row["paused"] else 0
-    return rows
+    import ipaddress
+
+    try:
+        raw_rows = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw_rows, list):
+            raise ValueError("配置文件顶层格式必须为列表")
+    except Exception as exc:
+        backup_path = _safe_backup_corrupt_config(path)
+        raise PartialLoadError(
+            f"配置文件解析失败：{exc}",
+            rows=[],
+            errors=[(None, None, str(exc))],
+            backup_path=backup_path,
+        ) from exc
+
+    loaded_rows = []
+    errors = []
+    for idx, raw_row in enumerate(raw_rows):
+        target_hint = None
+        try:
+            if not isinstance(raw_row, dict):
+                raise ValueError("记录格式不是对象")
+            row = dict(raw_row)
+            target = row["target"]
+            if not isinstance(target, (list, tuple)) or len(target) != 3:
+                raise ValueError("保存的机器地址格式无效")
+            ip, port, user = target
+            target_hint = f"{ip}:{port}"
+            ipaddress.ip_address(ip)
+            if not isinstance(port, int) or not 1 <= port <= 65535 or not isinstance(user, str):
+                raise ValueError("保存的机器信息无效")
+            row["target"] = (ip, port, user)
+            row["password"] = protect(base64.b64decode(row["password"]), decrypt=True).decode()
+            row["groups"] = normalize_groups(row.get("groups"))
+            row["ssh_key_path"] = str(row.get("ssh_key_path") or "").strip()
+            row["auto_push_ssh_key"] = bool(row.get("auto_push_ssh_key", False)) if row["ssh_key_path"] else False
+            if row.get("exclusive"):
+                decoded = protect(base64.b64decode(row["exclusive"]), decrypt=True).decode("utf-8")
+                row["exclusive"] = json.loads(decoded)
+            else:
+                row["exclusive"] = None
+            row.pop("sudo_mode", None)
+            row.pop("sudo_password", None)
+            row["paused"] = bool(row.get("paused", False))
+            row["failures"] = max(0, int(row.get("failures", 0)))
+            row["due"] = float("inf") if row["paused"] else 0
+            loaded_rows.append(row)
+        except Exception as exc:
+            errors.append((idx, target_hint, str(exc)))
+
+    if errors:
+        backup_path = _safe_backup_corrupt_config(path)
+        first_idx, first_hint, first_err = errors[0]
+        label = first_hint or f"第 {first_idx + 1} 条"
+        raise PartialLoadError(
+            f"共 {len(errors)} / {len(raw_rows)} 条机器记录读取或解密失败（如 {label}：{first_err}）",
+            rows=loaded_rows,
+            errors=errors,
+            backup_path=backup_path,
+        )
+    return loaded_rows

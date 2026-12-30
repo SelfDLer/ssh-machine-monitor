@@ -188,6 +188,115 @@ class ActionTests(unittest.TestCase):
         self.assertIn("内核 D 状态无法终止", summary_text)
         self.assertIn("500", summary_text)
 
+    def test_container_init_seed_is_protected_and_not_killed(self):
+        proc_map = {
+            1: {"comm": "systemd", "ppid": 0, "starttime": "1", "cmdline": "/sbin/init", "ns_pid": "pid:[1]"},
+            400: {
+                "comm": "python3",
+                "ppid": 100,
+                "starttime": "400",
+                "cmdline": "python3 train.py",
+                "ns_pid": "pid:[400]",
+                "nspid": "400 1",
+                "uid": 0,
+            },
+        }
+        res, signaled, live = _run_kill_with_fake_proc([{"pid": 400, "starttime": "400"}], proc_map)
+        self.assertEqual(signaled, [])
+        self.assertIn(400, live)
+        self.assertEqual(res["summary"]["skipped_changed"], 1)
+        self.assertEqual(res["summary"]["npu_count"], 0)
+
+    def test_downward_walk_enforces_uid_and_namespace_isolation(self):
+        proc_map = {
+            1: {"comm": "systemd", "ppid": 0, "starttime": "1", "cmdline": "/sbin/init", "ns_pid": "pid:[1]", "uid": 0},
+            30: {
+                "comm": "torchrun",
+                "ppid": 1,
+                "starttime": "30",
+                "cmdline": "python3 /usr/bin/torchrun train.py",
+                "cwd": "/work/proj",
+                "ns_pid": "pid:[1]",
+                "uid": 1000,
+            },
+            31: {
+                "comm": "python3",
+                "ppid": 30,
+                "starttime": "31",
+                "cmdline": "python3 train.py",
+                "cwd": "/work/proj",
+                "ns_pid": "pid:[1]",
+                "uid": 1000,
+            },
+            32: {
+                "comm": "python3",
+                "ppid": 31,
+                "starttime": "32",
+                "cmdline": "python3 dataloader",
+                "cwd": "/work/proj",
+                "ns_pid": "pid:[1]",
+                "uid": 1000,
+            },
+            33: {
+                "comm": "python3",
+                "ppid": 30,
+                "starttime": "33",
+                "cmdline": "python3 other_user_task.py",
+                "cwd": "/work/proj",
+                "ns_pid": "pid:[1]",
+                "uid": 1001,
+            },
+            34: {
+                "comm": "python3",
+                "ppid": 30,
+                "starttime": "34",
+                "cmdline": "python3 other_ns_task.py",
+                "cwd": "/work/proj",
+                "ns_pid": "pid:[999]",
+                "uid": 1000,
+            },
+        }
+        _res, _signaled, live = _run_kill_with_fake_proc([{"pid": 31, "starttime": "31"}], proc_map)
+        for pid in (30, 31, 32):
+            self.assertNotIn(pid, live)
+        # Different UID (33) and different PID namespace (34) children must NEVER be touched.
+        self.assertIn(33, live)
+        self.assertIn(34, live)
+
+    def test_unrelated_same_cwd_python_parent_and_jupyter_not_climbed_while_mp_spawn_is(self):
+        # Case A: Generic Python orchestrator/scheduler in same cwd spawns unrelated sibling -> do NOT climb!
+        proc_map = {
+            1: {"comm": "systemd", "ppid": 0, "starttime": "1", "cmdline": "/sbin/init"},
+            60: {"comm": "python3", "ppid": 1, "starttime": "60", "cmdline": "python3 scheduler.py", "cwd": "/work/proj", "uid": 1000},
+            61: {"comm": "python3", "ppid": 60, "starttime": "61", "cmdline": "python3 train_npu.py", "cwd": "/work/proj", "uid": 1000},
+            62: {"comm": "python3", "ppid": 60, "starttime": "62", "cmdline": "python3 eval_sibling.py", "cwd": "/work/proj", "uid": 1000},
+        }
+        _res, _signaled, live = _run_kill_with_fake_proc([{"pid": 61, "starttime": "61"}], proc_map)
+        self.assertNotIn(61, live)
+        self.assertIn(60, live)
+        self.assertIn(62, live)
+
+        # Case B: Jupyter ipykernel parent with multiprocessing.spawn child -> ipykernel must NEVER be climbed!
+        proc_map_jup = {
+            1: {"comm": "systemd", "ppid": 0, "starttime": "1", "cmdline": "/sbin/init"},
+            70: {"comm": "python3", "ppid": 1, "starttime": "70", "cmdline": "python3 -m ipykernel_launcher -f conn.json", "cwd": "/work/nb", "uid": 1000},
+            71: {"comm": "python3", "ppid": 70, "starttime": "71", "cmdline": "python3 -c from multiprocessing.spawn import spawn_main", "cwd": "/work/nb", "uid": 1000},
+        }
+        _res2, _signaled2, live2 = _run_kill_with_fake_proc([{"pid": 71, "starttime": "71"}], proc_map_jup)
+        self.assertNotIn(71, live2)
+        self.assertIn(70, live2)
+
+        # Case C: Plain python3 train.py spawning multiprocessing.spawn worker in same cwd -> DOES climb and stop parent!
+        proc_map_mp = {
+            1: {"comm": "systemd", "ppid": 0, "starttime": "1", "cmdline": "/sbin/init"},
+            80: {"comm": "python3", "ppid": 1, "starttime": "80", "cmdline": "python3 train.py --epochs 10", "cwd": "/work/proj", "uid": 1000},
+            81: {"comm": "python3", "ppid": 80, "starttime": "81", "cmdline": "python3 -c from multiprocessing.spawn import spawn_main", "cwd": "/work/proj", "uid": 1000},
+        }
+        _res3, signaled3, live3 = _run_kill_with_fake_proc([{"pid": 81, "starttime": "81"}], proc_map_mp)
+        self.assertNotIn(80, live3)
+        self.assertNotIn(81, live3)
+        self.assertEqual([pid for pid, sig in signaled3 if sig == signal.SIGTERM], [80, 81])
+
 
 if __name__ == "__main__":
     unittest.main()

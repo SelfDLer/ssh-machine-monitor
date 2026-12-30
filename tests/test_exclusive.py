@@ -516,6 +516,7 @@ class ExclusiveWorkflowTests(unittest.TestCase):
         for cmd in (
             preflight_cmd,
             stage_cmd,
+            exclusive.build_cleanup_staged_backup_command("root", "/var/backups/ssh-monitor-exclusive"),
             apply_cmd,
             exclusive.build_kick_ssh_command(True),
             restore_cmd,
@@ -1098,6 +1099,400 @@ class ExclusiveIntegrationTests(unittest.TestCase):
         finally:
             root.destroy()
             gc.collect()
+
+
+class HighRiskSecurityRegressionTests(unittest.TestCase):
+    def tearDown(self):
+        gc.collect()
+
+    @staticmethod
+    def _sample_stage_response():
+        return {
+            "already_locked": False,
+            "target_user": "root",
+            "home_dir": "/root",
+            "uid": 0,
+            "gid": 0,
+            "locked_at": "2026-12-30T10:00:00Z",
+            "remote_backup_dir": "/var/backups/ssh-monitor-exclusive/root",
+            "shadow_hash": "$6$salt$originalhash",
+            "auth_keys_existed": True,
+            "auth_keys_mode": 0o600,
+            "auth_keys_sha256": "deadbeef",
+            "auth_keys_b64": base64.b64encode(b"ssh-ed25519 AAAAC3... old@host\n").decode(),
+            "auth_keys2_existed": False,
+            "auth_keys2_mode": 0o600,
+            "auth_keys2_sha256": "",
+            "auth_keys2_b64": "",
+        }
+
+    def test_1_local_backup_save_failure_aborts_lock_and_cleans_remote_stage(self):
+        row = {"target": ("10.0.0.1", 22, "root"), "password": "old-secret-password", "key": "SHA256:abc"}
+        order = []
+        sock, transport = MagicMock(), MagicMock()
+
+        def fake_execute(_transport, command, **kwargs):
+            label = kwargs.get("label", "")
+            if "备份原始凭据" in label:
+                order.append("stage")
+                return json.dumps(self._sample_stage_response())
+            if "清理未应用的远端暂存备份" in label:
+                order.append("cleanup_staged")
+                return json.dumps({"cleaned": True})
+            order.append(f"unexpected:{label}")
+            return json.dumps({"ok": True})
+
+        def failing_backup_ready(_record):
+            order.append("persist_failed")
+            raise RuntimeError("DPAPI save failed")
+
+        with patch.object(exclusive, "_open_transport", return_value=(sock, transport)), \
+                patch.object(npu, "execute", side_effect=fake_execute):
+            with self.assertRaises(RuntimeError) as err:
+                exclusive.lock_machine(
+                    row,
+                    temp_password="NewTempPass!99",
+                    public_keys=SAMPLE_PUBKEY,
+                    on_backup_ready=failing_backup_ready,
+                )
+
+        self.assertIn("DPAPI save failed", str(err.exception))
+        self.assertEqual(order, ["stage", "persist_failed", "cleanup_staged"])
+        transport.close.assert_called_once()
+
+    def test_2_apply_script_rolls_back_keys_on_chpasswd_failure_and_lock_rolls_back(self):
+        import io
+        import types
+
+        # Part A: Execute actual remote apply script with chpasswd returning non-zero.
+        with tempfile.TemporaryDirectory() as directory:
+            home_dir = Path(directory) / "home"
+            ssh_dir = home_dir / ".ssh"
+            ssh_dir.mkdir(parents=True)
+            orig_ak = b"ssh-ed25519 AAAAC3... original-ak@host\n"
+            orig_ak2 = b"ssh-ed25519 AAAAC3... original-ak2@host\n"
+            (ssh_dir / "authorized_keys").write_bytes(orig_ak)
+            (ssh_dir / "authorized_keys2").write_bytes(orig_ak2)
+
+            backup_root = Path(directory) / "backups"
+            user_bak = backup_root / "root"
+            user_bak.mkdir(parents=True)
+            (user_bak / "authorized_keys.bak").write_bytes(orig_ak)
+            (user_bak / "authorized_keys2.bak").write_bytes(orig_ak2)
+            (user_bak / "backup_meta.json").write_text(json.dumps({
+                "version": 1,
+                "state": "staged",
+                "target_user": "root",
+                "auth_keys_existed": True,
+                "auth_keys_mode": 0o600,
+                "auth_keys2_existed": True,
+                "auth_keys2_mode": 0o600,
+            }), encoding="utf-8")
+
+            cmd = exclusive.build_apply_lock_command("root", str(backup_root), kick_others=False, keep_same_ip=False)
+            script = shlex.split(cmd)[2]
+            fake_pwd = types.ModuleType("pwd")
+            fake_pwd.getpwnam = lambda _u: types.SimpleNamespace(pw_dir=str(home_dir), pw_uid=0, pw_gid=0)
+            fake_proc = types.SimpleNamespace(returncode=1, stdout=b"", stderr=b"chpasswd: PAM auth error\n")
+            stderr_buf = io.StringIO()
+            stdin_buf = io.StringIO(json.dumps({"temp_password": "NewTempPass!99", "public_keys": SAMPLE_PUBKEY + "\n"}) + "\n")
+
+            with patch.dict(sys.modules, {"pwd": fake_pwd}), \
+                    patch("os.geteuid", create=True, return_value=0), \
+                    patch("os.chown", create=True), \
+                    patch("subprocess.run", return_value=fake_proc), \
+                    patch("sys.stdin", stdin_buf), \
+                    patch("sys.stderr", stderr_buf):
+                with self.assertRaises(SystemExit) as exit_ctx:
+                    exec(script, {})
+
+            self.assertEqual(exit_ctx.exception.code, 4)
+            self.assertIn("已自动回滚原始公钥文件", stderr_buf.getvalue())
+            self.assertEqual((ssh_dir / "authorized_keys").read_bytes(), orig_ak)
+            self.assertEqual((ssh_dir / "authorized_keys2").read_bytes(), orig_ak2)
+
+        # Part B: Host-side lock_machine triggers automatic rollback when apply_cmd fails.
+        row = {"target": ("10.0.0.1", 22, "root"), "password": "old-secret-password", "key": "SHA256:abc"}
+        order = []
+        sock, transport = MagicMock(), MagicMock()
+        on_rollback = Mock()
+
+        def fake_execute(_transport, _command, **kwargs):
+            label = kwargs.get("label", "")
+            if "备份原始凭据" in label:
+                order.append("stage")
+                return json.dumps(self._sample_stage_response())
+            if "替换密钥与密码" in label:
+                order.append("apply_failed")
+                raise RuntimeError("chpasswd failed")
+            if "自动回滚恢复" in label:
+                order.append("rollback")
+                return json.dumps({"ok": True, "source": "remote", "authorized_keys": "restored", "password_method": "shadow_hash"})
+            order.append(f"unexpected:{label}")
+            return json.dumps({"ok": True})
+
+        with patch.object(exclusive, "_open_transport", return_value=(sock, transport)), \
+                patch.object(npu, "execute", side_effect=fake_execute):
+            with self.assertRaises(RuntimeError) as err:
+                exclusive.lock_machine(
+                    row,
+                    temp_password="NewTempPass!99",
+                    public_keys=SAMPLE_PUBKEY,
+                    on_rollback=on_rollback,
+                )
+
+        self.assertEqual(order, ["stage", "apply_failed", "rollback"])
+        self.assertIn("已自动回滚", str(err.exception))
+        on_rollback.assert_called_once()
+
+    def test_3_kick_failure_preserves_locked_state_and_connection_info_uses_temp_password(self):
+        row = {"target": ("10.0.0.1", 22, "root"), "password": "old-secret-password", "key": "SHA256:abc"}
+        sock, transport = MagicMock(), MagicMock()
+
+        def fake_execute(_transport, _command, **kwargs):
+            label = kwargs.get("label", "")
+            if "备份原始凭据" in label:
+                return json.dumps(self._sample_stage_response())
+            if "替换密钥与密码" in label:
+                return json.dumps({"ok": True, "removed_ak2": False, "kicked": [], "kept_same_ip": []})
+            if "踢掉其他 SSH 连接" in label:
+                raise RuntimeError("kick command timed out")
+            raise AssertionError(f"unexpected label: {label}")
+
+        with patch.object(exclusive, "_open_transport", return_value=(sock, transport)), \
+                patch.object(npu, "execute", side_effect=fake_execute), \
+                patch.object(exclusive, "verify_password_login", return_value=True):
+            result = exclusive.lock_machine(
+                row,
+                temp_password="NewTempPass!99",
+                public_keys=SAMPLE_PUBKEY,
+                kick_others=True,
+            )
+
+        self.assertEqual(result["backup"]["state"], "locked")
+        self.assertEqual(result["backup"]["temp_password"], "NewTempPass!99")
+        self.assertIn("kick command timed out", result["kick_error"])
+        self.assertIn("kick command timed out", result["backup"]["kick_error"])
+        self.assertTrue(result["verified"])
+
+        # Connection dialog must copy/display temp_password even if row["password"] wasn't updated yet.
+        module = runpy.run_path("monitor.pyw")
+        root = module["tk"].Tk()
+        root.withdraw()
+        try:
+            with patch.object(storage, "load", return_value=[]):
+                app = module["Monitor"](root)
+            stale_row = {
+                "target": ("10.0.0.1", 22, "root"),
+                "password": "old-secret-password",
+                "exclusive": result["backup"],
+            }
+            self.assertEqual(app._effective_display_password(stale_row), "NewTempPass!99")
+            text = app._build_connection_info_text([stale_row], reveal_password=True)
+            self.assertIn("临时密码：NewTempPass!99", text)
+            self.assertIn("踢出会话警告：kick command timed out", text)
+            self.assertNotIn("old-secret-password", text)
+        finally:
+            root.destroy()
+
+    def test_4_restore_verify_failure_raises_and_preserves_backup_and_temp_key(self):
+        import time as _time
+        from datetime import datetime, timedelta
+
+        with tempfile.TemporaryDirectory() as directory:
+            temp_key = Path(directory) / "temp_restore.key"
+            temp_key.write_text("dummy-private-key", encoding="utf-8")
+            row = {
+                "target": ("10.0.0.1", 22, "root"),
+                "password": "NewTempPass!99",
+                "key": "SHA256:abc",
+                "exclusive": {
+                    "state": "locked",
+                    "target_user": "root",
+                    "backup_root": "/var/backups/ssh-monitor-exclusive",
+                    "remote_backup_dir": "/var/backups/ssh-monitor-exclusive/root",
+                    "original_password": "old-secret-password",
+                    "temp_password": "NewTempPass!99",
+                    "shadow_hash": "$6$salt$originalhash",
+                    "auth_keys_existed": True,
+                    "auth_keys_mode": 0o600,
+                    "auth_keys_sha256": "abc",
+                    "auth_keys_b64": "",
+                    "temp_key_path": str(temp_key),
+                },
+            }
+            sock, transport = MagicMock(), MagicMock()
+            with patch.object(exclusive, "_open_transport", return_value=(sock, transport)), \
+                    patch.object(npu, "execute", return_value=json.dumps({
+                        "ok": True, "source": "remote", "authorized_keys": "restored",
+                        "authorized_keys2": "removed", "password_method": "shadow_hash",
+                        "cleaned_remote_backup": True,
+                    })), \
+                    patch.object(exclusive, "verify_password_login", side_effect=RuntimeError("auth rejected")):
+                with self.assertRaises(RuntimeError) as err:
+                    exclusive.restore_machine(row)
+            self.assertIn("已保留本地独占备份与临时私钥", str(err.exception))
+            self.assertTrue(temp_key.exists())
+
+            # Auto-restore worker must also reject verified=False without deleting exclusive record or temp key.
+            module = runpy.run_path("monitor.pyw")
+            root = module["tk"].Tk()
+            root.withdraw()
+            try:
+                now = datetime.now().astimezone()
+                future_iso = (now + timedelta(hours=1)).isoformat(timespec="seconds")
+                with patch.object(storage, "load", return_value=[]), \
+                        patch.object(module["Monitor"], "_sync_sleep_prevention"):
+                    app = module["Monitor"](root)
+                app.persist = Mock()
+                app.persist_groups = Mock()
+                row_copy = dict(row)
+                row_copy["due"] = float("inf")
+                row_copy["exclusive"] = dict(row["exclusive"], auto_restore_at=future_iso, auto_restore_cleanup_key=True)
+                app.insert(row_copy)
+
+                with patch.object(
+                    exclusive,
+                    "restore_machine",
+                    return_value={
+                        "original_password": "old-secret-password",
+                        "temp_key_path": str(temp_key),
+                        "remote": {"ok": True},
+                        "verified": False,
+                        "verify_error": "auth rejected",
+                    },
+                ):
+                    app._check_scheduled_restores(now=now + timedelta(hours=2))
+                    deadline = _time.monotonic() + 3.0
+                    while app._auto_restore_running and _time.monotonic() < deadline:
+                        app._drain_auto_restore_events()
+                        _time.sleep(0.02)
+                    app._drain_auto_restore_events()
+
+                self.assertIsNotNone(app.targets["1"]["exclusive"])
+                self.assertEqual(app.targets["1"]["exclusive"]["original_password"], "old-secret-password")
+                self.assertTrue(temp_key.exists())
+            finally:
+                root.destroy()
+
+    def test_7_corrupt_storage_backs_up_and_blocks_overwrite_in_monitor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = Path(directory) / "machines.json"
+            storage.save([
+                dict(
+                    target=("10.0.0.1", 22, "root"),
+                    password="good-password",
+                    key="SHA256:good",
+                    exclusive={"state": "locked", "original_password": "orig-1"},
+                ),
+                dict(target=("10.0.0.2", 22, "root"), password="bad-password", key="SHA256:bad"),
+            ], cfg)
+
+            # Corrupt only the second record's encrypted password.
+            raw_list = json.loads(cfg.read_text(encoding="utf-8"))
+            raw_list[1]["password"] = "not-valid-base64!!!"
+            corrupt_text = json.dumps(raw_list, ensure_ascii=False, indent=2)
+            cfg.write_text(corrupt_text, encoding="utf-8")
+
+            with self.assertRaises(storage.PartialLoadError) as ctx:
+                storage.load(cfg)
+            err = ctx.exception
+            self.assertEqual(len(err.rows), 1)
+            self.assertEqual(err.rows[0]["target"], ("10.0.0.1", 22, "root"))
+            self.assertEqual(err.rows[0]["exclusive"]["original_password"], "orig-1")
+            self.assertEqual(len(err.errors), 1)
+            self.assertIsNotNone(err.backup_path)
+            self.assertTrue(Path(err.backup_path).exists())
+            self.assertEqual(Path(err.backup_path).read_text(encoding="utf-8"), corrupt_text)
+
+            # Boot Monitor with that PartialLoadError -> must load healthy row read-only and refuse persist()!
+            module = runpy.run_path("monitor.pyw")
+            root = module["tk"].Tk()
+            root.withdraw()
+            try:
+                with patch.object(storage, "load", side_effect=err), \
+                        patch.object(module["messagebox"], "showerror") as show_err, \
+                        patch.object(storage, "save") as save_mock, \
+                        patch.object(storage, "save_groups") as save_groups_mock:
+                    app = module["Monitor"](root)
+                    self.assertTrue(app._storage_load_failed)
+                    self.assertEqual(len(app.targets), 1)
+                    self.assertEqual(app.targets["1"]["target"], ("10.0.0.1", 22, "root"))
+
+                    # Normal persist returns False and never overwrites machines.json.
+                    self.assertFalse(app.persist())
+                    self.assertFalse(app.persist_groups())
+                    save_mock.assert_not_called()
+                    save_groups_mock.assert_not_called()
+
+                    # raise_on_error=True raises (blocking exclusive lock stage_backup).
+                    with self.assertRaises(RuntimeError):
+                        app.persist(raise_on_error=True)
+                    save_mock.assert_not_called()
+                    self.assertGreaterEqual(show_err.call_count, 2)
+            finally:
+                root.destroy()
+
+    def test_8_stage_backup_preserves_existing_root_mode_and_forbids_shared_roots(self):
+        import builtins
+        import io
+        import os
+        import types
+
+        for forbidden in ("/var/tmp", "/mnt", "/mnt/share", "/media", "/data", "/workspace", "/var/backups"):
+            with self.assertRaises(ValueError):
+                exclusive.validate_backup_dir(forbidden)
+
+        with tempfile.TemporaryDirectory() as directory:
+            home_dir = Path(directory) / "home"
+            (home_dir / ".ssh").mkdir(parents=True)
+            (home_dir / ".ssh" / "authorized_keys").write_text(SAMPLE_PUBKEY + "\n", encoding="utf-8")
+
+            existing_root = Path(directory) / "shared_existing"
+            existing_root.mkdir()
+            fresh_root = Path(directory) / "fresh_root"
+
+            real_open = builtins.open
+
+            def run_stage(backup_root_path):
+                cmd = exclusive.build_stage_backup_command("root", str(backup_root_path))
+                script = shlex.split(cmd)[2]
+                fake_pwd = types.ModuleType("pwd")
+                fake_pwd.getpwnam = lambda _u: types.SimpleNamespace(pw_dir=str(home_dir), pw_uid=0, pw_gid=0)
+                chmod_calls = []
+                real_chmod = os.chmod
+
+                def tracking_chmod(p, mode):
+                    chmod_calls.append((os.path.normpath(str(p)), mode))
+                    return real_chmod(p, mode)
+
+                def fake_open(p, *args, **kwargs):
+                    if str(p) == "/etc/shadow":
+                        return io.StringIO("root:$6$salt$hash:19000:0:99999:7:::\n")
+                    return real_open(p, *args, **kwargs)
+
+                stdout_buf = io.StringIO()
+                with patch.dict(sys.modules, {"pwd": fake_pwd}), \
+                        patch("os.geteuid", create=True, return_value=0), \
+                        patch("os.chmod", side_effect=tracking_chmod), \
+                        patch("builtins.open", side_effect=fake_open), \
+                        patch("sys.stdout", stdout_buf):
+                    exec(script, {})
+                return json.loads(stdout_buf.getvalue()), chmod_calls
+
+            res1, chmods1 = run_stage(existing_root)
+            self.assertFalse(res1["already_locked"])
+            norm_existing = os.path.normpath(str(existing_root))
+            norm_user1 = os.path.normpath(str(existing_root / "root"))
+            self.assertNotIn((norm_existing, 0o700), chmods1)
+            self.assertIn((norm_user1, 0o700), chmods1)
+
+            res2, chmods2 = run_stage(fresh_root)
+            self.assertFalse(res2["already_locked"])
+            norm_fresh = os.path.normpath(str(fresh_root))
+            norm_user2 = os.path.normpath(str(fresh_root / "root"))
+            self.assertIn((norm_fresh, 0o700), chmods2)
+            self.assertIn((norm_user2, 0o700), chmods2)
 
 
 if __name__ == "__main__":

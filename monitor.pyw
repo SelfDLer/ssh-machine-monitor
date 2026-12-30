@@ -347,6 +347,9 @@ class Monitor(
         self.defined_groups = []
         self.active_group = storage.ALL_GROUP
         self._group_display_map = {}
+        self._storage_load_failed = False
+        self._storage_load_error = ""
+        self._storage_corrupt_backup = None
 
     def _session_auth_sig(self, row_like, target, password, known):
         info = (row_like or {}).get("exclusive") or {}
@@ -445,12 +448,37 @@ class Monitor(
                     ssh_transport.close_session_pair(session.get("sock"), transport)
 
     def _load_saved_state(self):
+        self._storage_load_failed = False
+        self._storage_load_error = ""
+        self._storage_corrupt_backup = None
         try:
             loaded_rows = storage.load()
         except Exception as exc:
-            loaded_rows = []
+            self._storage_load_failed = True
+            self._storage_load_error = str(exc)
+            loaded_rows = list(getattr(exc, "rows", None) or [])
+            backup_path = getattr(exc, "backup_path", None)
+            self._storage_corrupt_backup = backup_path
             account_hint = "Windows 账户" if IS_WINDOWS else ("macOS 钥匙串" if IS_MACOS else "本地加密密钥")
-            messagebox.showerror("读取保存信息失败", f"无法恢复机器信息，请检查配置文件或 {account_hint}。\n{exc}")
+            backup_note = f"\n原配置文件已自动备份至：\n{backup_path}\n" if backup_path else "\n"
+            partial_note = (
+                f"\n其余 {len(loaded_rows)} 台可读机器已以只读保护模式载入（仍可查看凭据或恢复解锁）。"
+                if loaded_rows
+                else ""
+            )
+            audit_log.write(
+                "系统",
+                f"读取配置文件失败，已禁止覆盖写入原配置（{exc}）"
+                + (f"；备份路径：{backup_path}" if backup_path else ""),
+                level="ERROR",
+            )
+            messagebox.showerror(
+                "读取保存信息失败（已禁止覆盖原配置）",
+                f"无法完整恢复机器信息，请检查配置文件或 {account_hint}。\n{exc}"
+                f"{backup_note}"
+                "为防止覆盖丢失原有机器记录与独占加密备份，本次会话已暂停写入配置文件。"
+                f"{partial_note}\n请先排查或修复原配置后重启程序。",
+            )
         if loaded_rows:
             group_meta = storage.load_groups()
             self.defined_groups = list(group_meta.get("groups", []))
@@ -716,10 +744,14 @@ class Monitor(
         return ", ".join(groups) if groups else "—"
 
     def persist_groups(self):
+        if getattr(self, "_storage_load_failed", False):
+            return False
         try:
             storage.save_groups(self.all_group_names(), self.active_group)
+            return True
         except Exception as exc:
             messagebox.showerror("保存分组失败", f"分组配置尚未保存到磁盘。\n{exc}")
+            return False
 
     def refresh_group_selector(self):
         all_names = self.all_group_names()
@@ -944,6 +976,10 @@ class Monitor(
                             outcome = exclusive.restore_machine(row_snapshot, transport=live_transport)
                         else:
                             outcome = exclusive.restore_machine(row_snapshot)
+                    if outcome.get("verified") is False:
+                        raise RuntimeError(
+                            f"原密码登录验证未通过（{outcome.get('verify_error') or '验证失败'}），已保留本地独占备份与临时私钥"
+                        )
                     done_event = threading.Event()
                     self._auto_restore_queue.put((
                         "restored",
@@ -1256,13 +1292,31 @@ class Monitor(
         if not matched_proc:
             self.hide_process_details(clear_selection=False)
 
-    def persist(self):
+    def persist(self, raise_on_error=False):
+        if getattr(self, "_storage_load_failed", False):
+            backup_hint = (
+                f"\n原配置备份路径：{self._storage_corrupt_backup}"
+                if getattr(self, "_storage_corrupt_backup", None)
+                else ""
+            )
+            msg = (
+                "启动时读取配置文件失败，已禁止覆盖原配置文件以保护已有机器与独占加密备份。"
+                f"请先排查或修复原配置后重启程序。{backup_hint}"
+            )
+            if raise_on_error:
+                raise RuntimeError(msg)
+            messagebox.showerror("已阻止覆盖原配置", msg)
+            return False
         try:
             ordered = sorted(self.targets.values(), key=self.target_sort_key)
             storage.save(ordered)
             storage.save_groups(self.all_group_names(), self.active_group)
+            return True
         except Exception as exc:
+            if raise_on_error:
+                raise
             messagebox.showerror("保存失败", f"本次修改尚未保存到磁盘。\n{exc}")
+            return False
 
     def insert(self, row):
         self.sequence += 1

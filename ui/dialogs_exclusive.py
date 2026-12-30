@@ -519,9 +519,12 @@ class ExclusiveDialogsMixin:
                 try:
                     def stage_hook(record, machine_id=ident):
                         done_event = threading.Event()
-                        pending.put(("stage_backup", machine_id, record, done_event))
+                        ack = {"ok": False, "error": None}
+                        pending.put(("stage_backup", machine_id, record, done_event, ack))
                         if not done_event.wait(timeout=15):
                             raise RuntimeError("本地保存加密备份超时，已中止远程变更")
+                        if not ack["ok"]:
+                            raise RuntimeError(f"本地保存加密备份失败，已中止远程变更：{ack['error'] or '未知错误'}")
 
                     def rollback_hook(machine_id=ident):
                         done_event = threading.Event()
@@ -552,11 +555,24 @@ class ExclusiveDialogsMixin:
                     effective_key = outcome["backup"].get("temp_key_path") or outcome["backup"].get("auth_key_path")
                     succeeded_targets.append((row_snapshot["target"], effective_key))
                     sched_note = f"，定时恢复 {exclusive.format_restore_time_full(auto_restore_at)}" if auto_restore_at else ""
-                    audit_log.write(
-                        "独占锁定",
-                        f"锁定成功（踢掉 {len(outcome.get('kicked') or ())} 个连接{sched_note}）",
-                        target=row_snapshot["target"],
-                    )
+                    if outcome.get("kick_error"):
+                        pending.put((
+                            "log",
+                            f"{address}  ⚠ 独占锁定已生效并保存新凭据，但踢出其他 SSH 连接失败：{outcome['kick_error']}",
+                            "warn",
+                        ))
+                        audit_log.write(
+                            "独占锁定",
+                            f"锁定已生效但踢出其他连接失败：{outcome['kick_error']}{sched_note}",
+                            level="WARN",
+                            target=row_snapshot["target"],
+                        )
+                    else:
+                        audit_log.write(
+                            "独占锁定",
+                            f"锁定成功（踢掉 {len(outcome.get('kicked') or ())} 个连接{sched_note}）",
+                            target=row_snapshot["target"],
+                        )
                 except Exception as exc:
                     pending.put(("log", f"{address}  独占锁定失败：{exc}", "fail"))
                     audit_log.write(
@@ -594,12 +610,21 @@ class ExclusiveDialogsMixin:
                         append_log(f"前置安全检查未通过：0 / {total_count} 台通过，已阻止执行锁定。请先排查上方阻断项。", "fail")
                     return
                 elif kind == "stage_backup":
-                    _, ident, record, done_event = item
+                    _, ident, record, done_event, ack = item
                     row = self.targets.get(ident)
-                    if row is not None:
+                    if row is None:
+                        ack["error"] = "目标机器记录不存在"
+                    else:
+                        previous_exclusive = row.get("exclusive")
                         row["exclusive"] = record
-                        self.persist()
-                        self.refresh_overview()
+                        try:
+                            self.persist(raise_on_error=True)
+                        except Exception as exc:
+                            row["exclusive"] = previous_exclusive
+                            ack["error"] = str(exc)
+                        else:
+                            ack["ok"] = True
+                            self.refresh_overview()
                     done_event.set()
                 elif kind == "rolled_back":
                     _, ident, done_event = item
@@ -850,6 +875,10 @@ class ExclusiveDialogsMixin:
                             row_snapshot,
                             on_output=lambda msg, host=address: pending.put(("log", f"{host}  {msg}")),
                             transport=live_transport,
+                        )
+                    if outcome.get("verified") is False:
+                        raise RuntimeError(
+                            f"原密码登录验证未通过（{outcome.get('verify_error') or '验证失败'}），已保留本地独占备份与临时私钥"
                         )
                     done_event = threading.Event()
                     pending.put(("restored", ident, outcome["original_password"], outcome.get("temp_key_path"), delete_temp_keys, done_event))

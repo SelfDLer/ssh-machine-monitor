@@ -22,6 +22,12 @@ class ConnectionInfoMixin:
             return ssh_dir
         return exclusive.default_keys_dir()
 
+    def _effective_display_password(self, row):
+        info = (row or {}).get("exclusive") or {}
+        if info and info.get("temp_password"):
+            return info["temp_password"]
+        return (row or {}).get("password", "")
+
     def _build_connection_info_text(self, rows, reveal_password=False):
         blocks = []
         for row in rows:
@@ -53,8 +59,14 @@ class ConnectionInfoMixin:
                 lines.append(f"  所属分组：{self.format_groups(row)}")
 
             pw_label = "临时密码" if info else "当前密码"
-            pw_value = row.get("password", "") if reveal_password else "••••••••（勾选左下角「显示明文密码」查看）"
+            effective_pw = self._effective_display_password(row)
+            pw_value = effective_pw if reveal_password else "••••••••（勾选左下角「显示明文密码」查看）"
             lines.append(f"  {pw_label}：{pw_value}")
+            if info and info.get("state") != "locked":
+                orig_pw = info.get("original_password") or row.get("password", "")
+                if orig_pw and orig_pw != effective_pw:
+                    orig_val = orig_pw if reveal_password else "••••••••（待恢复状态，勾选「显示明文密码」可同时核对）"
+                    lines.append(f"  备份原密码：{orig_val}")
 
             cfg_key = row.get("ssh_key_path", "")
             active_key = self.row_ssh_key_path(row, require_exists=False)
@@ -80,6 +92,8 @@ class ConnectionInfoMixin:
                 lines.append(f"  锁定时间：{info.get('locked_at', '未知')}")
                 if info.get("auto_restore_at"):
                     lines.append(f"  定时恢复：{exclusive.format_restore_time_full(info['auto_restore_at'])}")
+                if info.get("kick_error"):
+                    lines.append(f"  踢出会话警告：{info['kick_error']}")
                 lines.append(f"  远端备份：{info.get('remote_backup_dir', '未知')}")
 
             effective_key = self.row_ssh_key_path(row, require_exists=True)
@@ -165,7 +179,10 @@ class ConnectionInfoMixin:
             copy_pw_btn = ttk.Button(action_row, text=pw_label)
             copy_pw_btn.configure(
                 command=lambda: self._copy_to_clipboard(
-                    rows[0].get("password", ""), parent=dialog, button=copy_pw_btn, original_label=pw_label
+                    self._effective_display_password(rows[0]),
+                    parent=dialog,
+                    button=copy_pw_btn,
+                    original_label=pw_label,
                 )
             )
             copy_pw_btn.pack(side="left", padx=(0, 8))
