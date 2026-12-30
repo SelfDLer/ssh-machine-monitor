@@ -29,6 +29,7 @@ from ui import (
     BatchDialogsMixin,
     ConnectionInfoMixin,
     ExclusiveDialogsMixin,
+    FloatingWidgetMixin,
     GroupDialogsMixin,
     LogViewerMixin,
     ProcessPanelMixin,
@@ -40,6 +41,7 @@ from ui import (
 
 class Monitor(
     TableInteractionMixin,
+    FloatingWidgetMixin,
     ProcessPanelMixin,
     ConnectionInfoMixin,
     LogViewerMixin,
@@ -57,12 +59,15 @@ class Monitor(
         root.configure(bg="#f3f6fa")
         self.center_window(root, 1280, 840)
         self._setup_styles(root)
+        self._init_floating_state()
         self._build_main_window(root)
         self._build_entry_dialog(root)
         self._init_runtime_state()
         has_missed_schedules = self._load_saved_state()
         self.refresh_group_selector()
         self._sync_sleep_prevention()
+        if self._ui_prefs.get("floating_enabled"):
+            self.open_floating_widget(persist=False)
         audit_log.write("系统", f"启动 Ascend 机器监控 v0.11.5（已载入 {len(self.targets)} 台机器，当前分组：{self.active_group}）")
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         if has_missed_schedules:
@@ -119,6 +124,8 @@ class Monitor(
         ttk.Label(header, text="Ascend 机器监控", style="Title.TLabel").pack(side="left")
         ttk.Button(header, text="＋ 添加机器", style="Primary.TButton", command=self.new_machine).pack(side="right")
         ttk.Button(header, text="运行日志", command=self.open_log_dialog).pack(side="right", padx=(0, 8))
+        self.floating_btn = ttk.Button(header, text="悬浮窗", command=self.toggle_floating_widget)
+        self.floating_btn.pack(side="right", padx=(0, 8))
         summary_row = ttk.Frame(frame)
         summary_row.pack(fill="x", pady=(4, 6))
         self.summary = ttk.Label(summary_row, text="添加机器开始监控", style="Summary.TLabel")
@@ -474,6 +481,7 @@ class Monitor(
         if self._sleep_prevented:
             set_prevent_idle_sleep(False)
             self._sleep_prevented = False
+        self.close_floating_widget(restore_main=False, persist=False)
         self._close_all_sessions()
         audit_log.write("系统", "正常关闭程序并释放全部 SSH 长连接")
         self.root.destroy()
@@ -1163,6 +1171,7 @@ class Monitor(
         if locked:
             summary += f"    ·    已独占 {locked} 台"
         self.summary.configure(text=summary)
+        self._update_floating_widget()
 
     def set_text(self, widget, value):
         widget.configure(state="normal")
@@ -1744,8 +1753,10 @@ def run_smoke_test():
     assert storage.protect(storage.protect(probe), decrypt=True) == probe
     orig_load = storage.load
     orig_load_groups = storage.load_groups
+    orig_load_ui_prefs = storage.load_ui_prefs
     storage.load = lambda *a, **kw: []
     storage.load_groups = lambda *a, **kw: {"groups": [], "active_group": storage.ALL_GROUP}
+    storage.load_ui_prefs = lambda *a, **kw: storage.default_ui_prefs()
     window = tk.Tk()
     window.withdraw()
     try:
@@ -1757,6 +1768,7 @@ def run_smoke_test():
         window.destroy()
         storage.load = orig_load
         storage.load_groups = orig_load_groups
+        storage.load_ui_prefs = orig_load_ui_prefs
 
 
 if __name__ == "__main__":

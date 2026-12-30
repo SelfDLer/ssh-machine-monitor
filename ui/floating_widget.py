@@ -1,0 +1,935 @@
+import base64
+import math
+import struct
+import tkinter as tk
+from tkinter import font as tkfont
+from tkinter import ttk
+import zlib
+
+from core import audit_log, storage
+from core.platform_utils import IS_MACOS, IS_WINDOWS, UI_FONT
+
+_TRANSPARENT_KEY = "#010203"
+_PILL_HEIGHT = 34
+_PILL_PNG_CACHE = {}
+
+_THEMES = {
+    "idle": {
+        "bg": (236, 253, 245),       # #ecfdf5 soft emerald tint
+        "border": (16, 185, 129),    # #10b981 emerald
+        "dot": (16, 185, 129),       # #10b981
+        "fg": "#065f46",
+    },
+    "idle_pulse": {
+        "bg": (209, 250, 229),       # #d1fae5 vivid mint pulse
+        "border": (5, 150, 105),     # #059669
+        "dot": (5, 150, 105),        # #059669
+        "fg": "#064e3b",
+    },
+    "busy": {
+        "bg": (255, 247, 237),       # #fff7ed soft warm peach
+        "border": (251, 146, 60),    # #fb923c
+        "dot": (234, 88, 12),        # #ea580c
+        "fg": "#9a3412",
+    },
+    "error": {
+        "bg": (254, 242, 242),       # #fef2f2 soft rose
+        "border": (239, 68, 68),     # #ef4444
+        "dot": (220, 38, 38),        # #dc2626
+        "fg": "#991b1b",
+    },
+    "unknown": {
+        "bg": (248, 250, 252),       # #f8fafc clean light slate
+        "border": (148, 163, 184),   # #94a3b8
+        "dot": (100, 116, 139),      # #64748b
+        "fg": "#334155",
+    },
+}
+
+
+def _encode_png_rgba(width, height, pixels):
+    raw = bytearray()
+    stride = width * 4
+    for y in range(height):
+        raw.append(0)
+        start = y * stride
+        raw.extend(pixels[start : start + stride])
+
+    def chunk(tag, data):
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+        + chunk(b"IEND", b"")
+    )
+
+
+def _rounded_rect_sdf(px, py, x0, y0, x1, y1, radius):
+    cx = max(x0 + radius, min(px, x1 - radius))
+    cy = max(y0 + radius, min(py, y1 - radius))
+    dx = px - cx
+    dy = py - cy
+    outside = math.hypot(dx, dy) - radius
+    if outside > 0:
+        return outside
+    return max(x0 - px, px - x1, y0 - py, py - y1, outside)
+
+
+def _pill_png_b64(width, height, theme_key, key_outside=False):
+    cache_key = (width, height, theme_key, bool(key_outside))
+    cached = _PILL_PNG_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    spec = _THEMES.get(theme_key, _THEMES["unknown"])
+    bg_r, bg_g, bg_b = spec["bg"]
+    bd_r, bd_g, bd_b = spec["border"]
+    dt_r, dt_g, dt_b = spec["dot"]
+
+    radius = (height - 2) / 2.0
+    border_w = 1.4
+    dot_cx, dot_cy, dot_r = 16.0, height / 2.0, 4.6
+    samples = 4
+    inv_s2 = 1.0 / (samples * samples)
+    buf = bytearray(width * height * 4)
+
+    for y in range(height):
+        for x in range(width):
+            out_hits = 0
+            in_fill = 0
+            in_dot = 0
+            for sy in range(samples):
+                py = y + (sy + 0.5) / samples
+                for sx in range(samples):
+                    px = x + (sx + 0.5) / samples
+                    d = _rounded_rect_sdf(px, py, 0.5, 0.5, width - 0.5, height - 0.5, radius)
+                    if d <= 0.0:
+                        out_hits += 1
+                        if d <= -border_w:
+                            in_fill += 1
+                            if math.hypot(px - dot_cx, py - dot_cy) <= dot_r:
+                                in_dot += 1
+            idx = (y * width + x) * 4
+            if out_hits == 0:
+                if key_outside:
+                    buf[idx : idx + 4] = bytes((1, 2, 3, 255))
+                continue
+
+            # For Windows -transparentcolor, avoid blending exterior edge against key color (zero dark halo).
+            if key_outside:
+                if out_hits < (samples * samples) // 2:
+                    buf[idx : idx + 4] = bytes((1, 2, 3, 255))
+                    continue
+                fill_frac = in_fill / float(out_hits)
+                dot_frac = in_dot / float(out_hits)
+                r = bd_r * (1.0 - fill_frac) + bg_r * fill_frac
+                g = bd_g * (1.0 - fill_frac) + bg_g * fill_frac
+                b = bd_b * (1.0 - fill_frac) + bg_b * fill_frac
+                if dot_frac > 0.0:
+                    r = r * (1.0 - dot_frac) + dt_r * dot_frac
+                    g = g * (1.0 - dot_frac) + dt_g * dot_frac
+                    b = b * (1.0 - dot_frac) + dt_b * dot_frac
+                buf[idx : idx + 4] = bytes((int(round(r)), int(round(g)), int(round(b)), 255))
+            else:
+                alpha = out_hits * inv_s2
+                fill_frac = in_fill / float(out_hits)
+                dot_frac = in_dot / float(out_hits)
+                r = bd_r * (1.0 - fill_frac) + bg_r * fill_frac
+                g = bd_g * (1.0 - fill_frac) + bg_g * fill_frac
+                b = bd_b * (1.0 - fill_frac) + bg_b * fill_frac
+                if dot_frac > 0.0:
+                    r = r * (1.0 - dot_frac) + dt_r * dot_frac
+                    g = g * (1.0 - dot_frac) + dt_g * dot_frac
+                    b = b * (1.0 - dot_frac) + dt_b * dot_frac
+                buf[idx : idx + 4] = bytes((int(round(r)), int(round(g)), int(round(b)), int(round(alpha * 255))))
+
+    encoded = base64.b64encode(_encode_png_rgba(width, height, buf)).decode("ascii")
+    _PILL_PNG_CACHE[cache_key] = encoded
+    return encoded
+
+
+class FloatingWidgetMixin:
+    def _init_floating_state(self):
+        self._floating_win = None
+        self._floating_canvas = None
+        self._floating_popup = None
+        self._floating_menu = None
+        self._floating_bg_img = None
+        self._floating_width = 128
+        self._floating_hover_after_id = None
+        self._floating_leave_after_id = None
+        self._floating_pulse_after_id = None
+        self._floating_pulse_remaining = 0
+        self._floating_pulse_phase = False
+        self._floating_prev_idle = None
+        self._floating_drag = None
+        self._floating_last_snapshot = None
+        if audit_log._is_test_process():
+            self._ui_prefs = storage.default_ui_prefs()
+        else:
+            self._ui_prefs = storage.load_ui_prefs()
+
+    def _persist_ui_prefs(self):
+        if audit_log._is_test_process():
+            return
+        try:
+            storage.save_ui_prefs(self._ui_prefs)
+        except Exception:
+            pass
+
+    def _sync_floating_toggle_button(self):
+        btn = getattr(self, "floating_btn", None)
+        if btn is None:
+            return
+        try:
+            if btn.winfo_exists():
+                active = self.is_floating_open()
+                btn.configure(text="悬浮窗 ✓" if active else "悬浮窗")
+        except tk.TclError:
+            pass
+
+    def is_floating_open(self):
+        win = getattr(self, "_floating_win", None)
+        if win is None:
+            return False
+        try:
+            return bool(win.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def toggle_floating_widget(self):
+        if self.is_floating_open():
+            self.close_floating_widget(restore_main=True, persist=True)
+        else:
+            self.open_floating_widget(persist=True)
+
+    def _default_floating_position(self, width):
+        screen_w = max(self.root.winfo_screenwidth(), 800)
+        screen_h = max(self.root.winfo_screenheight(), 600)
+        x = max(16, screen_w - width - 28)
+        y = max(48, screen_h - _PILL_HEIGHT - 84)
+        return x, y
+
+    def _clamp_floating_position(self, x, y, width):
+        screen_w = max(self.root.winfo_screenwidth(), 800)
+        screen_h = max(self.root.winfo_screenheight(), 600)
+        x = max(6, min(int(x), screen_w - width - 6))
+        y = max(6, min(int(y), screen_h - _PILL_HEIGHT - 42))
+        return x, y
+
+    def open_floating_widget(self, persist=True):
+        if self.is_floating_open():
+            try:
+                self._floating_win.lift()
+            except tk.TclError:
+                pass
+            self._update_floating_widget()
+            self._sync_floating_toggle_button()
+            return self._floating_win
+
+        win = tk.Toplevel(self.root)
+        win.withdraw()
+        win.overrideredirect(True)
+        try:
+            win.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        try:
+            win.attributes("-alpha", 0.86)
+        except tk.TclError:
+            pass
+
+        canvas_bg = _TRANSPARENT_KEY if IS_WINDOWS else "#f8fafc"
+        if IS_WINDOWS:
+            win.configure(bg=_TRANSPARENT_KEY)
+            try:
+                win.attributes("-transparentcolor", _TRANSPARENT_KEY)
+            except tk.TclError:
+                canvas_bg = "#f8fafc"
+        elif IS_MACOS:
+            try:
+                win.tk.call("::tk::unsupported::MacWindowStyle", "style", win._w, "plain", "none")
+            except tk.TclError:
+                pass
+            try:
+                win.attributes("-transparent", True)
+                canvas_bg = "systemTransparent"
+                win.configure(bg="systemTransparent")
+            except tk.TclError:
+                win.configure(bg="#f8fafc")
+                canvas_bg = "#f8fafc"
+        else:
+            win.configure(bg="#f8fafc")
+
+        canvas = tk.Canvas(
+            win,
+            width=self._floating_width,
+            height=_PILL_HEIGHT,
+            bg=canvas_bg,
+            highlightthickness=0,
+            borderwidth=0,
+            cursor="hand2",
+        )
+        canvas.pack(fill="both", expand=True)
+
+        self._floating_win = win
+        self._floating_canvas = canvas
+        self._floating_use_key_mask = IS_WINDOWS and canvas_bg == _TRANSPARENT_KEY
+
+        menu = tk.Menu(win, tearoff=False)
+        self._floating_menu = menu
+
+        for widget in (win, canvas):
+            widget.bind("<Enter>", self._on_floating_enter)
+            widget.bind("<Leave>", self._on_floating_leave)
+            widget.bind("<ButtonPress-1>", self._on_floating_b1_press)
+            widget.bind("<B1-Motion>", self._on_floating_b1_motion)
+            widget.bind("<ButtonRelease-1>", self._on_floating_b1_release)
+            widget.bind("<Button-3>", self._on_floating_context_menu)
+            if IS_MACOS:
+                widget.bind("<Button-2>", self._on_floating_context_menu)
+                widget.bind("<Control-Button-1>", self._on_floating_context_menu)
+
+        self._floating_prev_idle = None
+        self._update_floating_widget(trigger_pulse=False)
+
+        fx = self._ui_prefs.get("floating_x")
+        fy = self._ui_prefs.get("floating_y")
+        if fx is None or fy is None:
+            fx, fy = self._default_floating_position(self._floating_width)
+        else:
+            fx, fy = self._clamp_floating_position(fx, fy, self._floating_width)
+        win.geometry(f"{self._floating_width}x{_PILL_HEIGHT}+{fx}+{fy}")
+        win.deiconify()
+        try:
+            win.lift()
+        except tk.TclError:
+            pass
+
+        self._ui_prefs["floating_enabled"] = True
+        self._ui_prefs["floating_x"] = fx
+        self._ui_prefs["floating_y"] = fy
+        if persist:
+            self._persist_ui_prefs()
+        self._sync_floating_toggle_button()
+        return win
+
+    def close_floating_widget(self, restore_main=True, persist=True):
+        self._cancel_floating_timers()
+        self._hide_floating_popup()
+        win = getattr(self, "_floating_win", None)
+        self._floating_win = None
+        self._floating_canvas = None
+        self._floating_menu = None
+        self._floating_bg_img = None
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except tk.TclError:
+                pass
+        self._ui_prefs["floating_enabled"] = False
+        if persist:
+            self._persist_ui_prefs()
+        if restore_main:
+            self._show_main_window()
+        self._sync_floating_toggle_button()
+
+    def _cancel_floating_timers(self):
+        for attr in ("_floating_hover_after_id", "_floating_leave_after_id", "_floating_pulse_after_id"):
+            after_id = getattr(self, attr, None)
+            if after_id:
+                try:
+                    self.root.after_cancel(after_id)
+                except tk.TclError:
+                    pass
+                setattr(self, attr, None)
+        self._floating_pulse_remaining = 0
+        self._floating_pulse_phase = False
+
+    def _show_main_window(self):
+        try:
+            if not self.root.winfo_exists():
+                return
+            self.root.deiconify()
+            if self.root.state() == "iconic":
+                self.root.state("normal")
+            self.root.lift()
+            self.root.focus_force()
+        except tk.TclError:
+            pass
+
+    def _toggle_main_window_visibility(self):
+        try:
+            if not self.root.winfo_exists():
+                return
+            state = self.root.state()
+            if state in ("withdrawn", "iconic"):
+                self._show_main_window()
+            else:
+                self.root.iconify()
+        except tk.TclError:
+            pass
+
+    def _hide_main_to_floating(self):
+        if not self.is_floating_open():
+            self.open_floating_widget(persist=True)
+        try:
+            self.root.withdraw()
+        except tk.TclError:
+            pass
+
+    def _collect_floating_snapshot(self):
+        scope = self._ui_prefs.get("floating_scope", "current")
+        visible = self.visible_items()
+        if scope == "common":
+            scoped = [(ident, row) for ident, row in visible if "常用" in (row.get("groups") or ())]
+            scope_label = "常用"
+        else:
+            scoped = visible
+            scope_label = self.active_group
+
+        total = len(scoped)
+        idle_items = []
+        busy_items = []
+        abnormal_items = []
+        unknown_count = 0
+
+        for ident, row in scoped:
+            values, tag = self.row_status_summary(row)
+            is_error, is_locked = self.row_status_flags(row, values=values, tag=tag)
+            ip, port, _user = row["target"]
+            addr = f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"
+            item = {
+                "ident": ident,
+                "addr": addr,
+                "status": values[0],
+                "units": values[1],
+                "conn": row.get("display_status") or ("已暂停" if row.get("paused") else "等待连接"),
+                "locked": is_locked,
+                "error": is_error,
+                "tag": tag,
+            }
+            if is_error:
+                abnormal_items.append(item)
+            if tag == "ok" and not is_error:
+                idle_items.append(item)
+            elif tag == "busy":
+                busy_items.append(item)
+            elif tag == "unknown" and not is_error:
+                unknown_count += 1
+
+        # Unlocked idle machines first, then self-locked idle machines.
+        idle_items.sort(key=lambda x: (1 if x["locked"] else 0, x["addr"]))
+
+        return {
+            "scope": scope,
+            "scope_label": scope_label,
+            "active_group": self.active_group,
+            "total": total,
+            "idle": idle_items,
+            "busy_count": len(busy_items),
+            "abnormal": abnormal_items,
+            "unknown_count": unknown_count,
+        }
+
+    def _update_floating_widget(self, trigger_pulse=True):
+        if not self.is_floating_open():
+            return
+        snap = self._collect_floating_snapshot()
+        self._floating_last_snapshot = snap
+
+        idle_n = len(snap["idle"])
+        abn_n = len(snap["abnormal"])
+        total = snap["total"]
+        prev_idle = self._floating_prev_idle
+        self._floating_prev_idle = idle_n
+
+        if (
+            trigger_pulse
+            and self._ui_prefs.get("floating_alert", True)
+            and prev_idle == 0
+            and idle_n > 0
+        ):
+            self._start_floating_pulse()
+
+        if total == 0:
+            theme = "unknown"
+            main_text = "无机器" if snap["scope"] == "current" else "常用无监控"
+        elif idle_n > 0:
+            theme = "idle_pulse" if self._floating_pulse_phase else "idle"
+            main_text = f"空闲 {idle_n}/{total}"
+        elif snap["busy_count"] > 0:
+            theme = "busy"
+            main_text = f"全忙 {snap['busy_count']}/{total}"
+        elif abn_n > 0:
+            theme = "error"
+            main_text = f"异常 {abn_n}/{total}"
+        else:
+            theme = "unknown"
+            main_text = f"待检测 {total}"
+
+        warn_text = f"⚠{abn_n}" if (abn_n > 0 and theme != "error") else ""
+        width = self._measure_pill_width(main_text, warn_text)
+
+        self._render_floating_pill(width, theme, main_text, warn_text)
+
+        if self._floating_popup is not None:
+            try:
+                if self._floating_popup.winfo_exists():
+                    self._populate_floating_popup(self._floating_popup, snap)
+            except tk.TclError:
+                pass
+
+    def _measure_pill_width(self, main_text, warn_text=""):
+        try:
+            fnt = tkfont.Font(root=self.root, family=UI_FONT, size=9, weight="bold")
+            main_w = fnt.measure(main_text)
+            warn_w = (fnt.measure(warn_text) + 12) if warn_text else 0
+            return max(106, min(210, 28 + main_w + warn_w + 14))
+        except tk.TclError:
+            est = 34 + len(main_text) * 10 + (len(warn_text) * 10 + 14 if warn_text else 12)
+            return max(106, min(210, est))
+
+    def _render_floating_pill(self, width, theme_key, main_text, warn_text):
+        win = self._floating_win
+        canvas = self._floating_canvas
+        if win is None or canvas is None:
+            return
+        try:
+            if not win.winfo_exists() or not canvas.winfo_exists():
+                return
+        except tk.TclError:
+            return
+
+        if width != self._floating_width:
+            old_w = self._floating_width
+            self._floating_width = width
+            try:
+                cur_x = win.winfo_x()
+                cur_y = win.winfo_y()
+                screen_w = max(self.root.winfo_screenwidth(), 800)
+                # Keep right edge anchored when docked on the right half of screen.
+                if cur_x + old_w // 2 > screen_w // 2:
+                    cur_x = cur_x + old_w - width
+                cur_x, cur_y = self._clamp_floating_position(cur_x, cur_y, width)
+                win.geometry(f"{width}x{_PILL_HEIGHT}+{cur_x}+{cur_y}")
+                canvas.configure(width=width, height=_PILL_HEIGHT)
+            except tk.TclError:
+                pass
+
+        b64 = _pill_png_b64(width, _PILL_HEIGHT, theme_key, key_outside=self._floating_use_key_mask)
+        img = tk.PhotoImage(master=win, data=b64)
+        self._floating_bg_img = img
+
+        spec = _THEMES.get(theme_key, _THEMES["unknown"])
+        canvas.delete("all")
+        canvas.create_image(0, 0, anchor="nw", image=img)
+        canvas.create_text(
+            28,
+            _PILL_HEIGHT // 2,
+            anchor="w",
+            text=main_text,
+            fill=spec["fg"],
+            font=(UI_FONT, 9, "bold"),
+        )
+        if warn_text:
+            canvas.create_text(
+                width - 11,
+                _PILL_HEIGHT // 2,
+                anchor="e",
+                text=warn_text,
+                fill="#dc2626",
+                font=(UI_FONT, 9, "bold"),
+            )
+
+    def _start_floating_pulse(self):
+        if self._floating_pulse_after_id:
+            try:
+                self.root.after_cancel(self._floating_pulse_after_id)
+            except tk.TclError:
+                pass
+            self._floating_pulse_after_id = None
+        self._floating_pulse_remaining = 8
+        self._floating_pulse_phase = True
+        self._step_floating_pulse()
+
+    def _step_floating_pulse(self):
+        self._floating_pulse_after_id = None
+        if not self.is_floating_open():
+            self._floating_pulse_phase = False
+            self._floating_pulse_remaining = 0
+            return
+        if self._floating_pulse_remaining <= 0:
+            self._floating_pulse_phase = False
+            self._update_floating_widget(trigger_pulse=False)
+            return
+        self._floating_pulse_remaining -= 1
+        self._floating_pulse_phase = not self._floating_pulse_phase
+        self._update_floating_widget(trigger_pulse=False)
+        self._floating_pulse_after_id = self.root.after(420, self._step_floating_pulse)
+
+    def _on_floating_enter(self, _event=None):
+        if self._floating_leave_after_id:
+            try:
+                self.root.after_cancel(self._floating_leave_after_id)
+            except tk.TclError:
+                pass
+            self._floating_leave_after_id = None
+        if self.is_floating_open():
+            try:
+                self._floating_win.attributes("-alpha", 0.99)
+            except tk.TclError:
+                pass
+        if self._floating_drag is None and not self._floating_hover_after_id:
+            self._floating_hover_after_id = self.root.after(220, self._show_floating_popup)
+
+    def _on_floating_leave(self, _event=None):
+        if self._floating_hover_after_id:
+            try:
+                self.root.after_cancel(self._floating_hover_after_id)
+            except tk.TclError:
+                pass
+            self._floating_hover_after_id = None
+        if self._floating_leave_after_id:
+            try:
+                self.root.after_cancel(self._floating_leave_after_id)
+            except tk.TclError:
+                pass
+        self._floating_leave_after_id = self.root.after(260, self._maybe_finish_floating_hover)
+
+    def _pointer_inside_widget(self, widget):
+        if widget is None:
+            return False
+        try:
+            if not widget.winfo_exists():
+                return False
+            px, py = widget.winfo_pointerxy()
+            x0, y0 = widget.winfo_rootx(), widget.winfo_rooty()
+            return x0 <= px <= x0 + widget.winfo_width() and y0 <= py <= y0 + widget.winfo_height()
+        except tk.TclError:
+            return False
+
+    def _maybe_finish_floating_hover(self):
+        self._floating_leave_after_id = None
+        if self._pointer_inside_widget(self._floating_win) or self._pointer_inside_widget(self._floating_popup):
+            return
+        self._hide_floating_popup()
+        if self.is_floating_open():
+            try:
+                self._floating_win.attributes("-alpha", 0.86)
+            except tk.TclError:
+                pass
+
+    def _show_floating_popup(self):
+        self._floating_hover_after_id = None
+        if not self.is_floating_open() or self._floating_drag is not None:
+            return
+        if not self._pointer_inside_widget(self._floating_win):
+            return
+        snap = self._floating_last_snapshot or self._collect_floating_snapshot()
+        popup = self._floating_popup
+        if popup is None or not popup.winfo_exists():
+            popup = tk.Toplevel(self.root)
+            popup.withdraw()
+            popup.overrideredirect(True)
+            try:
+                popup.attributes("-topmost", True)
+            except tk.TclError:
+                pass
+            popup.configure(bg="#cbd5e1", padx=1, pady=1)
+            popup.bind("<Enter>", self._on_floating_enter)
+            popup.bind("<Leave>", self._on_floating_leave)
+            self._floating_popup = popup
+        self._populate_floating_popup(popup, snap)
+        popup.update_idletasks()
+        pw = max(250, popup.winfo_reqwidth())
+        ph = popup.winfo_reqheight()
+
+        wx = self._floating_win.winfo_rootx()
+        wy = self._floating_win.winfo_rooty()
+        ww = self._floating_win.winfo_width()
+        screen_w = max(self.root.winfo_screenwidth(), 800)
+        screen_h = max(self.root.winfo_screenheight(), 600)
+
+        px = max(8, min(wx + ww - pw, screen_w - pw - 8))
+        if wy - ph - 8 >= 8:
+            py = wy - ph - 8
+        else:
+            py = min(screen_h - ph - 40, wy + _PILL_HEIGHT + 8)
+        popup.geometry(f"{pw}x{ph}+{px}+{py}")
+        popup.deiconify()
+        try:
+            popup.lift()
+        except tk.TclError:
+            pass
+
+    def _populate_floating_popup(self, popup, snap):
+        for child in list(popup.winfo_children()):
+            child.destroy()
+        body = tk.Frame(popup, bg="#ffffff")
+        body.pack(fill="both", expand=True)
+
+        header = tk.Frame(body, bg="#edf3fb", padx=10, pady=6)
+        header.pack(fill="x")
+        title_txt = f"{snap['scope_label']}  ·  空闲 {len(snap['idle'])} / {snap['total']} 台"
+        tk.Label(
+            header, text=title_txt, bg="#edf3fb", fg="#153f75",
+            font=(UI_FONT, 9, "bold"), anchor="w",
+        ).pack(side="left")
+        if snap["abnormal"]:
+            tk.Label(
+                header, text=f"⚠ 异常 {len(snap['abnormal'])}", bg="#edf3fb", fg="#dc2626",
+                font=(UI_FONT, 9, "bold"),
+            ).pack(side="right", padx=(8, 0))
+
+        content = tk.Frame(body, bg="#ffffff", padx=8, pady=6)
+        content.pack(fill="both", expand=True)
+
+        if snap["idle"]:
+            tk.Label(
+                content, text="可用空闲机器（点击定位，右侧直接 SSH）", bg="#ffffff", fg="#526b85",
+                font=(UI_FONT, 8), anchor="w",
+            ).pack(fill="x", pady=(0, 3))
+            for item in snap["idle"][:6]:
+                self._add_popup_machine_row(content, item, is_idle=True)
+            if len(snap["idle"]) > 6:
+                tk.Label(
+                    content, text=f"… 另有 {len(snap['idle']) - 6} 台空闲机器，点击胶囊查看全部",
+                    bg="#ffffff", fg="#64748b", font=(UI_FONT, 8), anchor="w", padx=4,
+                ).pack(fill="x", pady=(2, 0))
+        elif snap["total"] == 0:
+            msg = "当前分组暂无机器"
+            if snap["scope"] == "common" and snap["active_group"] not in (storage.ALL_GROUP, "常用"):
+                msg = f"当前主窗仅监控「{snap['active_group']}」，未包含「常用」"
+            tk.Label(content, text=msg, bg="#ffffff", fg="#64748b", font=(UI_FONT, 9), anchor="w", padx=4, pady=4).pack(fill="x")
+        elif snap["busy_count"] > 0:
+            tk.Label(
+                content,
+                text=f"当前暂无空闲机器（{snap['busy_count']} 台有进程占用）",
+                bg="#ffffff", fg="#9a3412", font=(UI_FONT, 9), anchor="w", padx=4, pady=4,
+            ).pack(fill="x")
+        else:
+            tk.Label(
+                content, text="暂无已连接空闲机器，请稍候或查看异常列表",
+                bg="#ffffff", fg="#64748b", font=(UI_FONT, 9), anchor="w", padx=4, pady=4,
+            ).pack(fill="x")
+
+        if snap["abnormal"]:
+            tk.Frame(content, bg="#e2e8f0", height=1).pack(fill="x", pady=(5, 4))
+            tk.Label(
+                content, text="异常 / 离线机器", bg="#ffffff", fg="#b91c1c",
+                font=(UI_FONT, 8, "bold"), anchor="w",
+            ).pack(fill="x", pady=(0, 2))
+            for item in snap["abnormal"][:3]:
+                self._add_popup_machine_row(content, item, is_idle=False)
+            if len(snap["abnormal"]) > 3:
+                tk.Label(
+                    content, text=f"… 另有 {len(snap['abnormal']) - 3} 台异常，点击胶囊查看",
+                    bg="#ffffff", fg="#b91c1c", font=(UI_FONT, 8), anchor="w", padx=4,
+                ).pack(fill="x", pady=(2, 0))
+
+        footer = tk.Frame(body, bg="#f8fafc", padx=10, pady=4)
+        footer.pack(fill="x")
+        tk.Label(
+            footer, text="单击胶囊呼出/收起主窗  ·  左键拖动  ·  右键设置",
+            bg="#f8fafc", fg="#64748b", font=(UI_FONT, 8), anchor="w",
+        ).pack(side="left")
+
+    def _add_popup_machine_row(self, parent, item, is_idle=True):
+        row_frame = tk.Frame(parent, bg="#ffffff", padx=4, pady=2, cursor="hand2")
+        row_frame.pack(fill="x")
+
+        dot_color = "#10b981" if is_idle else "#dc2626"
+        dot_char = "●" if is_idle else "▲"
+        dot_lbl = tk.Label(row_frame, text=dot_char, bg="#ffffff", fg=dot_color, font=(UI_FONT, 8))
+        dot_lbl.pack(side="left", padx=(0, 5))
+
+        addr_lbl = tk.Label(
+            row_frame, text=item["addr"], bg="#ffffff",
+            fg="#0f172a" if is_idle else "#991b1b",
+            font=(UI_FONT, 9, "bold" if is_idle else "normal"), anchor="w",
+        )
+        addr_lbl.pack(side="left")
+
+        if is_idle:
+            tag_txt = "已独占" if item["locked"] else (item["units"] if item["units"] != "—" else "空闲")
+            tag_fg = "#2463ba" if item["locked"] else "#147861"
+        else:
+            reason = item["status"] if item["status"] != "未知" else item["conn"]
+            tag_txt = reason[:14]
+            tag_fg = "#b91c1c"
+        tag_lbl = tk.Label(row_frame, text=tag_txt, bg="#ffffff", fg=tag_fg, font=(UI_FONT, 8), padx=6)
+        tag_lbl.pack(side="left")
+
+        ssh_btn = None
+        if is_idle:
+            ssh_btn = tk.Label(
+                row_frame, text="SSH", bg="#edf3fb", fg="#2463ba",
+                font=(UI_FONT, 8, "bold"), padx=6, pady=1, cursor="hand2",
+            )
+            ssh_btn.pack(side="right", padx=(6, 0))
+            ssh_btn.bind("<Button-1>", lambda _e, ident=item["ident"]: self._floating_quick_ssh(ident))
+
+        hover_targets = [row_frame, dot_lbl, addr_lbl, tag_lbl]
+
+        def set_bg(color):
+            for w in hover_targets:
+                try:
+                    w.configure(bg=color)
+                except tk.TclError:
+                    pass
+
+        for w in hover_targets:
+            w.bind("<Enter>", lambda _e: set_bg("#eff6ff"))
+            w.bind("<Leave>", lambda _e: set_bg("#ffffff"))
+            w.bind("<Button-1>", lambda _e, ident=item["ident"]: self._floating_focus_machine(ident))
+
+    def _floating_focus_machine(self, ident):
+        self._hide_floating_popup()
+        self._show_main_window()
+        if self.table.exists(ident):
+            self.table.selection_set(ident)
+            self.table.focus(ident)
+            self.table.see(ident)
+            self.render()
+
+    def _floating_quick_ssh(self, ident):
+        self._hide_floating_popup()
+        if self.table.exists(ident):
+            self.table.selection_set(ident)
+            self.table.focus(ident)
+            self.render()
+            self.open_powershell_ssh()
+
+    def _hide_floating_popup(self):
+        popup = getattr(self, "_floating_popup", None)
+        if popup is not None:
+            try:
+                if popup.winfo_exists():
+                    popup.withdraw()
+            except tk.TclError:
+                pass
+
+    def _on_floating_b1_press(self, event):
+        if not self.is_floating_open():
+            return
+        self._hide_floating_popup()
+        if self._floating_hover_after_id:
+            try:
+                self.root.after_cancel(self._floating_hover_after_id)
+            except tk.TclError:
+                pass
+            self._floating_hover_after_id = None
+        self._floating_drag = {
+            "start_rx": event.x_root,
+            "start_ry": event.y_root,
+            "win_x": self._floating_win.winfo_x(),
+            "win_y": self._floating_win.winfo_y(),
+            "moved": False,
+        }
+
+    def _on_floating_b1_motion(self, event):
+        drag = self._floating_drag
+        if not drag or not self.is_floating_open():
+            return
+        dx = event.x_root - drag["start_rx"]
+        dy = event.y_root - drag["start_ry"]
+        if not drag["moved"] and (abs(dx) >= 4 or abs(dy) >= 4):
+            drag["moved"] = True
+        if not drag["moved"]:
+            return
+        nx, ny = self._clamp_floating_position(drag["win_x"] + dx, drag["win_y"] + dy, self._floating_width)
+        try:
+            self._floating_win.geometry(f"{self._floating_width}x{_PILL_HEIGHT}+{nx}+{ny}")
+        except tk.TclError:
+            pass
+
+    def _on_floating_b1_release(self, _event=None):
+        drag = self._floating_drag
+        self._floating_drag = None
+        if not drag or not self.is_floating_open():
+            return
+        if not drag["moved"]:
+            self._toggle_main_window_visibility()
+            return
+        try:
+            nx = self._floating_win.winfo_x()
+            ny = self._floating_win.winfo_y()
+            screen_w = max(self.root.winfo_screenwidth(), 800)
+            if nx <= 22:
+                nx = 8
+            elif nx + self._floating_width >= screen_w - 22:
+                nx = screen_w - self._floating_width - 8
+            nx, ny = self._clamp_floating_position(nx, ny, self._floating_width)
+            self._floating_win.geometry(f"{self._floating_width}x{_PILL_HEIGHT}+{nx}+{ny}")
+            self._ui_prefs["floating_x"] = nx
+            self._ui_prefs["floating_y"] = ny
+            self._persist_ui_prefs()
+        except tk.TclError:
+            pass
+
+    def _set_floating_scope(self, scope):
+        self._ui_prefs["floating_scope"] = "common" if scope == "common" else "current"
+        self._floating_prev_idle = None
+        self._persist_ui_prefs()
+        self._update_floating_widget(trigger_pulse=False)
+
+    def _toggle_floating_alert(self):
+        self._ui_prefs["floating_alert"] = not bool(self._ui_prefs.get("floating_alert", True))
+        self._persist_ui_prefs()
+
+    def _reset_floating_position(self):
+        if not self.is_floating_open():
+            return
+        fx, fy = self._default_floating_position(self._floating_width)
+        try:
+            self._floating_win.geometry(f"{self._floating_width}x{_PILL_HEIGHT}+{fx}+{fy}")
+        except tk.TclError:
+            pass
+        self._ui_prefs["floating_x"] = fx
+        self._ui_prefs["floating_y"] = fy
+        self._persist_ui_prefs()
+
+    def _on_floating_context_menu(self, event):
+        if not self.is_floating_open() or self._floating_menu is None:
+            return
+        self._hide_floating_popup()
+        menu = self._floating_menu
+        menu.delete(0, tk.END)
+        try:
+            main_hidden = self.root.state() in ("withdrawn", "iconic")
+        except tk.TclError:
+            main_hidden = False
+        if main_hidden:
+            menu.add_command(label="显示主窗口", command=self._show_main_window)
+        else:
+            menu.add_command(label="收起主窗口到任务栏", command=self._toggle_main_window_visibility)
+            menu.add_command(label="隐藏主窗口（仅留悬浮窗）", command=self._hide_main_to_floating)
+        menu.add_separator()
+        scope = self._ui_prefs.get("floating_scope", "current")
+        cur_mark = "● " if scope == "current" else "   "
+        com_mark = "● " if scope == "common" else "   "
+        menu.add_command(
+            label=f"{cur_mark}统计范围：当前分组（{self.active_group}）",
+            command=lambda: self._set_floating_scope("current"),
+        )
+        menu.add_command(
+            label=f"{com_mark}统计范围：仅「常用」分组",
+            command=lambda: self._set_floating_scope("common"),
+        )
+        menu.add_separator()
+        alert_mark = "✓ " if self._ui_prefs.get("floating_alert", True) else "   "
+        menu.add_command(label=f"{alert_mark}出现空闲机器时闪烁提醒", command=self._toggle_floating_alert)
+        menu.add_command(label="重置停靠位置（右下角）", command=self._reset_floating_position)
+        menu.add_separator()
+        menu.add_command(label="关闭悬浮窗", command=lambda: self.close_floating_widget(restore_main=True, persist=True))
+        menu.add_command(label="退出监控程序", command=self.on_close)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()

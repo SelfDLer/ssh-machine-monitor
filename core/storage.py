@@ -276,6 +276,55 @@ def load_groups(path=None):
         return {"groups": [], "active_group": ALL_GROUP}
 
 
+def ui_prefs_path(path=None):
+    return Path(path) if path is not None else (app_data_dir() / "ui_prefs.json")
+
+
+def default_ui_prefs():
+    return {
+        "floating_enabled": False,
+        "floating_x": None,
+        "floating_y": None,
+        "floating_alert": True,
+        "floating_scope": "current",
+    }
+
+
+def load_ui_prefs(path=None):
+    defaults = default_ui_prefs()
+    target = ui_prefs_path(path)
+    if not target.exists():
+        return defaults
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return defaults
+        out = dict(defaults)
+        out["floating_enabled"] = bool(data.get("floating_enabled", False))
+        fx, fy = data.get("floating_x"), data.get("floating_y")
+        out["floating_x"] = int(fx) if isinstance(fx, (int, float)) and not isinstance(fx, bool) else None
+        out["floating_y"] = int(fy) if isinstance(fy, (int, float)) and not isinstance(fy, bool) else None
+        out["floating_alert"] = bool(data.get("floating_alert", True))
+        scope = str(data.get("floating_scope") or "current")
+        out["floating_scope"] = scope if scope in ("current", "common") else "current"
+        return out
+    except Exception:
+        return defaults
+
+
+def save_ui_prefs(prefs, path=None):
+    clean = default_ui_prefs()
+    if isinstance(prefs, dict):
+        clean["floating_enabled"] = bool(prefs.get("floating_enabled", False))
+        fx, fy = prefs.get("floating_x"), prefs.get("floating_y")
+        clean["floating_x"] = int(fx) if isinstance(fx, (int, float)) and not isinstance(fx, bool) else None
+        clean["floating_y"] = int(fy) if isinstance(fy, (int, float)) and not isinstance(fy, bool) else None
+        clean["floating_alert"] = bool(prefs.get("floating_alert", True))
+        scope = str(prefs.get("floating_scope") or "current")
+        clean["floating_scope"] = scope if scope in ("current", "common") else "current"
+    _write_json_atomic(ui_prefs_path(path), clean)
+
+
 def save(rows, path=None):
     path = path or config_path()
     data = []
