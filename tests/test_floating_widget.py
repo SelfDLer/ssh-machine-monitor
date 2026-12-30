@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from core import storage
-from ui import floating_widget
+from ui import floating_widget, tray_icon
 
 
 class FloatingWidgetTests(unittest.TestCase):
@@ -24,6 +24,7 @@ class FloatingWidgetTests(unittest.TestCase):
                     "floating_y": 680,
                     "floating_alert": False,
                     "floating_scope": "common",
+                    "minimize_to_tray": False,
                 },
                 path=pref_path,
             )
@@ -33,6 +34,7 @@ class FloatingWidgetTests(unittest.TestCase):
             self.assertEqual((loaded["floating_x"], loaded["floating_y"]), (1240, 680))
             self.assertFalse(loaded["floating_alert"])
             self.assertEqual(loaded["floating_scope"], "common")
+            self.assertFalse(loaded["minimize_to_tray"])
 
             # Invalid scope/dock/coords fall back cleanly.
             pref_path.write_text(
@@ -172,6 +174,26 @@ class FloatingWidgetTests(unittest.TestCase):
                 self.assertGreater(len(popup.winfo_children()), 0)
                 app._floating_focus_machine("1")
                 self.assertEqual(app.table.selection(), ("1",))
+
+                # Copy idle IPs copies bare IPs (no :port) for easy pasting to agents.
+                copied = []
+                with patch.object(app, "_copy_text_silent", side_effect=lambda t: (copied.append(t), True)[1]):
+                    idle_text = app.copy_idle_ips()
+                    self.assertEqual(idle_text, "10.0.1.1")
+                    self.assertEqual(copied[-1], "10.0.1.1")
+                    app._floating_copy_ip("10.0.1.2")
+                    self.assertEqual(copied[-1], "10.0.1.2")
+                    # Tray action queue dispatches copy_idle_ips & toggle_min_to_tray on Tk thread.
+                    app._tray_queue.put("copy_idle_ips")
+                    app._tray_queue.put("toggle_min_to_tray")
+                    orig_min = app._ui_prefs["minimize_to_tray"]
+                    self.assertFalse(app._drain_tray_actions())
+                    self.assertEqual(app._ui_prefs["minimize_to_tray"], not orig_min)
+
+                # Tray PNG renderer produces valid PNG headers for every status badge.
+                for st in ("idle", "busy", "error", "unknown"):
+                    png = tray_icon.render_tray_icon_png(st)
+                    self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
 
                 # Close floating capsule restores button label and cleans up popup.
                 app.close_floating_widget(restore_main=False, persist=False)

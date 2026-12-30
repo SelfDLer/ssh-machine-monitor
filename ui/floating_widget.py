@@ -1,6 +1,7 @@
 import base64
 import ctypes
 import math
+import queue
 import struct
 import tkinter as tk
 from tkinter import font as tkfont
@@ -9,6 +10,7 @@ import zlib
 
 from core import audit_log, storage
 from core.platform_utils import IS_MACOS, IS_WINDOWS, UI_FONT
+from ui.tray_icon import WindowsTrayIcon
 
 if IS_WINDOWS:
     from ctypes import wintypes
@@ -277,10 +279,131 @@ class FloatingWidgetMixin:
         self._floating_last_snapshot = None
         self._floating_taskbar_slot = None
         self._floating_hidden_by_fullscreen = False
+        self._tray_queue = queue.Queue()
+        self._tray_icon = None
+        self._closing = False
         if audit_log._is_test_process():
             self._ui_prefs = storage.default_ui_prefs()
         else:
             self._ui_prefs = storage.load_ui_prefs()
+
+    def _init_tray_icon(self):
+        if not IS_WINDOWS or audit_log._is_test_process():
+            return False
+        if self._tray_icon is not None:
+            return self._tray_active()
+        tray = WindowsTrayIcon(self._tray_queue)
+        if tray.start():
+            self._tray_icon = tray
+            try:
+                self.root.bind("<Unmap>", self._on_root_unmap, add="+")
+            except tk.TclError:
+                pass
+            self._sync_tray_icon()
+            return True
+        return False
+
+    def _tray_active(self):
+        tray = getattr(self, "_tray_icon", None)
+        return bool(tray is not None and tray.active)
+
+    def _stop_tray_icon(self):
+        tray = getattr(self, "_tray_icon", None)
+        self._tray_icon = None
+        if tray is not None:
+            try:
+                tray.stop()
+            except Exception:
+                pass
+
+    def _drain_tray_actions(self):
+        q = getattr(self, "_tray_queue", None)
+        if q is None:
+            return False
+        while True:
+            try:
+                action = q.get_nowait()
+            except queue.Empty:
+                return False
+            if action == "show":
+                self._show_main_window()
+            elif action == "copy_idle_ips":
+                self.copy_idle_ips()
+            elif action == "toggle_floating":
+                self.toggle_floating_widget()
+            elif action == "toggle_min_to_tray":
+                self._toggle_minimize_to_tray()
+            elif action == "exit":
+                self.on_close()
+                return True
+
+    def _sync_tray_icon(self, snap=None):
+        if not self._tray_active():
+            return
+        if snap is None:
+            snap = self._floating_last_snapshot or self._collect_floating_snapshot()
+        idle_n = len(snap["idle"])
+        abn_n = len(snap["abnormal"])
+        total = snap["total"]
+        if total == 0:
+            status_key = "unknown"
+            tip = "Ascend 机器监控 · 暂无监控机器"
+        elif idle_n > 0:
+            status_key = "idle"
+            tip = f"Ascend 机器监控 · {snap['scope_label']} · 空闲 {idle_n}/{total} 台"
+        elif snap["busy_count"] > 0:
+            status_key = "busy"
+            tip = f"Ascend 机器监控 · {snap['scope_label']} · 全忙 {snap['busy_count']}/{total} 台"
+        elif abn_n > 0:
+            status_key = "error"
+            tip = f"Ascend 机器监控 · {snap['scope_label']} · 异常 {abn_n}/{total} 台"
+        else:
+            status_key = "unknown"
+            tip = f"Ascend 机器监控 · {snap['scope_label']} · 待检测 {total} 台"
+        if abn_n > 0 and status_key != "error":
+            tip += f" · 异常 {abn_n}"
+        self._tray_icon.update(
+            tooltip=tip,
+            status_key=status_key,
+            idle_count=idle_n,
+            floating_open=self.is_floating_open(),
+            minimize_to_tray=bool(self._ui_prefs.get("minimize_to_tray", True)),
+        )
+
+    def _toggle_minimize_to_tray(self):
+        self._ui_prefs["minimize_to_tray"] = not bool(self._ui_prefs.get("minimize_to_tray", True))
+        self._persist_ui_prefs()
+        self._sync_tray_icon()
+
+    def _on_root_unmap(self, event):
+        if event.widget is not self.root or getattr(self, "_closing", False):
+            return
+        if not self._tray_active() or not self._ui_prefs.get("minimize_to_tray", True):
+            return
+        try:
+            if self.root.state() == "iconic":
+                self.root.after(15, self._finish_minimize_to_tray)
+        except tk.TclError:
+            pass
+
+    def _finish_minimize_to_tray(self):
+        if getattr(self, "_closing", False):
+            return
+        if not self._tray_active() or not self._ui_prefs.get("minimize_to_tray", True):
+            return
+        try:
+            if self.root.winfo_exists() and self.root.state() == "iconic":
+                self.root.withdraw()
+        except tk.TclError:
+            pass
+
+    def _hide_main_to_tray(self):
+        if not self._tray_active() and not self.is_floating_open():
+            self.open_floating_widget(persist=True)
+        try:
+            self.root.withdraw()
+        except tk.TclError:
+            pass
 
     def _is_taskbar_dock_mode(self):
         return IS_WINDOWS and self._ui_prefs.get("floating_dock") == "taskbar"
@@ -456,6 +579,7 @@ class FloatingWidgetMixin:
         if persist:
             self._persist_ui_prefs()
         self._sync_floating_toggle_button()
+        self._sync_tray_icon()
         if self._is_taskbar_dock_mode():
             self._schedule_taskbar_dock_sync()
         return win
@@ -480,6 +604,7 @@ class FloatingWidgetMixin:
         if restore_main:
             self._show_main_window()
         self._sync_floating_toggle_button()
+        self._sync_tray_icon()
 
     def _cancel_floating_timers(self):
         for attr in (
@@ -606,6 +731,8 @@ class FloatingWidgetMixin:
             state = self.root.state()
             if state in ("withdrawn", "iconic"):
                 self._show_main_window()
+            elif self._tray_active() and self._ui_prefs.get("minimize_to_tray", True):
+                self.root.withdraw()
             else:
                 self.root.iconify()
         except tk.TclError:
@@ -642,6 +769,7 @@ class FloatingWidgetMixin:
             addr = f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"
             item = {
                 "ident": ident,
+                "ip": ip,
                 "addr": addr,
                 "status": values[0],
                 "units": values[1],
@@ -674,10 +802,15 @@ class FloatingWidgetMixin:
         }
 
     def _update_floating_widget(self, trigger_pulse=True):
-        if not self.is_floating_open():
+        floating_open = self.is_floating_open()
+        tray_active = self._tray_active()
+        if not floating_open and not tray_active:
             return
         snap = self._collect_floating_snapshot()
         self._floating_last_snapshot = snap
+        self._sync_tray_icon(snap)
+        if not floating_open:
+            return
 
         idle_n = len(snap["idle"])
         abn_n = len(snap["abnormal"])
@@ -931,10 +1064,20 @@ class FloatingWidgetMixin:
         content.pack(fill="both", expand=True)
 
         if snap["idle"]:
+            sec_bar = tk.Frame(content, bg="#ffffff")
+            sec_bar.pack(fill="x", pady=(0, 3))
             tk.Label(
-                content, text="可用空闲机器（点击定位，右侧直接 SSH）", bg="#ffffff", fg="#526b85",
+                sec_bar, text="可用空闲机器（点击定位）", bg="#ffffff", fg="#526b85",
                 font=(UI_FONT, 8), anchor="w",
-            ).pack(fill="x", pady=(0, 3))
+            ).pack(side="left")
+            copy_all_lbl = tk.Label(
+                sec_bar, text="复制全部 IP", bg="#ecfdf5", fg="#147861",
+                font=(UI_FONT, 8, "bold"), padx=6, pady=1, cursor="hand2",
+            )
+            copy_all_lbl.pack(side="right")
+            copy_all_lbl.bind("<Enter>", lambda _e, w=copy_all_lbl: w.configure(bg="#d1fae5"))
+            copy_all_lbl.bind("<Leave>", lambda _e, w=copy_all_lbl: w.configure(bg="#ecfdf5"))
+            copy_all_lbl.bind("<Button-1>", lambda _e, w=copy_all_lbl: self.copy_idle_ips(label_widget=w))
             for item in snap["idle"][:6]:
                 self._add_popup_machine_row(content, item, is_idle=True)
             if len(snap["idle"]) > 6:
@@ -1011,14 +1154,24 @@ class FloatingWidgetMixin:
         tag_lbl = tk.Label(row_frame, text=tag_txt, bg="#ffffff", fg=tag_fg, font=(UI_FONT, 8), padx=6)
         tag_lbl.pack(side="left")
 
-        ssh_btn = None
         if is_idle:
             ssh_btn = tk.Label(
                 row_frame, text="SSH", bg="#edf3fb", fg="#2463ba",
                 font=(UI_FONT, 8, "bold"), padx=6, pady=1, cursor="hand2",
             )
-            ssh_btn.pack(side="right", padx=(6, 0))
+            ssh_btn.pack(side="right", padx=(4, 0))
+            ssh_btn.bind("<Enter>", lambda _e, w=ssh_btn: w.configure(bg="#dbeafe"))
+            ssh_btn.bind("<Leave>", lambda _e, w=ssh_btn: w.configure(bg="#edf3fb"))
             ssh_btn.bind("<Button-1>", lambda _e, ident=item["ident"]: self._floating_quick_ssh(ident))
+
+        copy_btn = tk.Label(
+            row_frame, text="复制IP", bg="#f1f5f9", fg="#334155",
+            font=(UI_FONT, 8), padx=5, pady=1, cursor="hand2",
+        )
+        copy_btn.pack(side="right", padx=(6, 0))
+        copy_btn.bind("<Enter>", lambda _e, w=copy_btn: w.configure(bg="#e2e8f0"))
+        copy_btn.bind("<Leave>", lambda _e, w=copy_btn: w.configure(bg="#f1f5f9"))
+        copy_btn.bind("<Button-1>", lambda _e, ip=item["ip"], w=copy_btn: self._floating_copy_ip(ip, label_widget=w))
 
         hover_targets = [row_frame, dot_lbl, addr_lbl, tag_lbl]
 
@@ -1042,6 +1195,52 @@ class FloatingWidgetMixin:
             self.table.focus(ident)
             self.table.see(ident)
             self.render()
+
+    def _copy_text_silent(self, text):
+        if not text:
+            return False
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            self.root.update_idletasks()
+            return True
+        except tk.TclError:
+            return False
+
+    def _flash_copy_label(self, label_widget, original_text, original_fg):
+        if label_widget is None:
+            return
+        try:
+            if not label_widget.winfo_exists():
+                return
+            label_widget.configure(text="已复制 ✓", fg="#147861")
+            self.root.after(
+                1400,
+                lambda w=label_widget, txt=original_text, fg=original_fg: (
+                    w.winfo_exists() and w.configure(text=txt, fg=fg)
+                ),
+            )
+        except tk.TclError:
+            pass
+
+    def _floating_copy_ip(self, ip, label_widget=None):
+        if self._copy_text_silent(ip):
+            self._flash_copy_label(label_widget, "复制IP", "#334155")
+        return "break"
+
+    def copy_idle_ips(self, label_widget=None):
+        snap = self._collect_floating_snapshot()
+        ips = []
+        seen = set()
+        for item in snap["idle"]:
+            ip = item.get("ip")
+            if ip and ip not in seen:
+                seen.add(ip)
+                ips.append(ip)
+        text = ", ".join(ips)
+        if text and self._copy_text_silent(text):
+            self._flash_copy_label(label_widget, "复制全部 IP", "#147861")
+        return text
 
     def _floating_quick_ssh(self, ident):
         self._hide_floating_popup()
@@ -1153,8 +1352,17 @@ class FloatingWidgetMixin:
         if main_hidden:
             menu.add_command(label="显示主窗口", command=self._show_main_window)
         else:
-            menu.add_command(label="收起主窗口到任务栏", command=self._toggle_main_window_visibility)
-            menu.add_command(label="隐藏主窗口（仅留悬浮窗）", command=self._hide_main_to_floating)
+            if self._tray_active():
+                menu.add_command(label="隐藏主窗口到系统托盘（^）", command=self._hide_main_to_tray)
+            else:
+                menu.add_command(label="收起主窗口到任务栏", command=self._toggle_main_window_visibility)
+                menu.add_command(label="隐藏主窗口（仅留悬浮窗）", command=self._hide_main_to_floating)
+        snap = self._floating_last_snapshot or self._collect_floating_snapshot()
+        idle_n = len(snap["idle"])
+        if idle_n > 0:
+            menu.add_command(label=f"复制全部空闲 IP（{idle_n} 台）", command=self.copy_idle_ips)
+        else:
+            menu.add_command(label="暂无空闲 IP 可复制", state="disabled")
         menu.add_separator()
         if IS_WINDOWS:
             dock_mode = self._ui_prefs.get("floating_dock", "taskbar")
@@ -1183,6 +1391,9 @@ class FloatingWidgetMixin:
         menu.add_separator()
         alert_mark = "✓ " if self._ui_prefs.get("floating_alert", True) else "   "
         menu.add_command(label=f"{alert_mark}出现空闲机器时闪烁提醒", command=self._toggle_floating_alert)
+        if self._tray_active():
+            min_mark = "✓ " if self._ui_prefs.get("minimize_to_tray", True) else "   "
+            menu.add_command(label=f"{min_mark}最小化时隐藏到托盘（^）", command=self._toggle_minimize_to_tray)
         if not self._is_taskbar_dock_mode():
             menu.add_command(label="重置停靠位置（右下角）", command=self._reset_floating_position)
         menu.add_separator()

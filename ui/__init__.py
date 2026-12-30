@@ -8,6 +8,7 @@ from ui.floating_widget import FloatingWidgetMixin
 from ui.process_panel import ProcessPanelMixin
 from ui.status_icons import build_status_icons
 from ui.table_interaction import TableInteractionMixin
+from ui.tray_icon import WindowsTrayIcon
 
 __all__ = [
     "BatchDialogsMixin",
@@ -19,5 +20,6 @@ __all__ = [
     "ProcessPanelMixin",
     "SshKeysDialogsMixin",
     "TableInteractionMixin",
+    "WindowsTrayIcon",
     "build_status_icons",
 ]

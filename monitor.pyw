@@ -66,6 +66,7 @@ class Monitor(
         has_missed_schedules = self._load_saved_state()
         self.refresh_group_selector()
         self._sync_sleep_prevention()
+        self._init_tray_icon()
         if self._ui_prefs.get("floating_enabled"):
             self.open_floating_widget(persist=False)
         audit_log.write("系统", f"启动 Ascend 机器监控 v0.11.5（已载入 {len(self.targets)} 台机器，当前分组：{self.active_group}）")
@@ -472,6 +473,7 @@ class Monitor(
         return has_missed_schedules
 
     def on_close(self):
+        self._closing = True
         if getattr(self, "_proc_sash_after_id", None):
             try:
                 self.root.after_cancel(self._proc_sash_after_id)
@@ -482,6 +484,7 @@ class Monitor(
             set_prevent_idle_sleep(False)
             self._sleep_prevented = False
         self.close_floating_widget(restore_main=False, persist=False)
+        self._stop_tray_icon()
         self._close_all_sessions()
         audit_log.write("系统", "正常关闭程序并释放全部 SSH 长连接")
         self.root.destroy()
@@ -1610,6 +1613,8 @@ class Monitor(
                 self.events.put((ident, status, key, pause, resources, resource_status, generation))
 
     def tick(self):
+        if self._drain_tray_actions():
+            return
         self._drain_auto_restore_events()
         updated_ids = set()
         while not self.events.empty():
