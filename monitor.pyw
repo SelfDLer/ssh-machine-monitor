@@ -55,7 +55,7 @@ class Monitor(
     def __init__(self, root, activation_handle=None):
         self.root = root
         self._activation_handle = activation_handle
-        root.title("Ascend 机器监控 v0.11.5")
+        root.title("Ascend 机器监控 v0.12.0")
         root.minsize(960, 620)
         root.configure(bg="#f3f6fa")
         self.center_window(root, 1280, 840)
@@ -70,7 +70,7 @@ class Monitor(
         self._init_tray_icon()
         if self._ui_prefs.get("floating_enabled"):
             self.open_floating_widget(persist=False)
-        audit_log.write("系统", f"启动 Ascend 机器监控 v0.11.5（已载入 {len(self.targets)} 台机器，当前分组：{self.active_group}）")
+        audit_log.write("系统", f"启动 Ascend 机器监控 v0.12.0（已载入 {len(self.targets)} 台机器，当前分组：{self.active_group}）")
         root.protocol("WM_DELETE_WINDOW", self.on_window_close_request)
         if has_missed_schedules:
             root.after(450, self._notify_missed_schedules)

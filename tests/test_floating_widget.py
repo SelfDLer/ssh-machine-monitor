@@ -432,7 +432,9 @@ class FloatingWidgetTests(unittest.TestCase):
                 # Fullscreen hide requires 2 consecutive hits (debounces single-frame app launch flicker)
                 # and unchanged dock geometry avoids redundant win.geometry() redraws.
                 app._ui_prefs["floating_dock"] = "taskbar"
+                # Exercise the dock state machine without touching Win32 on macOS.
                 with patch.object(floating_widget, "IS_WINDOWS", True), \
+                        patch.object(app, "_own_window_hwnds", return_value=()), \
                         patch.object(floating_widget, "_win_topmost_noactivate") as topmost_mock:
                     with patch.object(floating_widget, "_query_win_taskbar_slot", return_value=((1200, 1038, 1032, 1080), False)):
                         self.assertTrue(app._apply_taskbar_dock_position(show=True))

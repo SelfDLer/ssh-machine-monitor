@@ -70,10 +70,10 @@ class AuditLogAndCleanupTests(unittest.TestCase):
                 patch.object(audit_log.sys, "argv", ["monitor.pyw"]):
             self.assertTrue(audit_log._logging_active())
         with patch.object(audit_log.sys, "frozen", True, create=True), \
-                patch.object(audit_log.sys, "argv", ["MachineMonitor-v0.11.5.exe"]):
+                patch.object(audit_log.sys, "argv", ["MachineMonitor-v0.12.0.exe"]):
             self.assertTrue(audit_log._logging_active())
         with patch.object(audit_log.sys, "frozen", True, create=True), \
-                patch.object(audit_log.sys, "argv", ["MachineMonitor-v0.11.5.exe", "--smoke-test"]):
+                patch.object(audit_log.sys, "argv", ["MachineMonitor-v0.12.0.exe", "--smoke-test"]):
             self.assertFalse(audit_log._logging_active())
 
     def test_monitor_log_viewer_transition_dedup_and_orphan_temp_key_cleanup(self):

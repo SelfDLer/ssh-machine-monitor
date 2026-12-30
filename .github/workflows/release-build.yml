@@ -6,11 +6,11 @@ on:
       version:
         description: "Release version (without leading v)"
         required: false
-        default: "0.11.5"
+        default: "0.12.0"
       macos_runner:
         description: "macOS arm64 runner image"
         required: false
-        default: "macos-26"
+        default: "macos-15"
         type: choice
         options:
           - macos-26
@@ -68,7 +68,7 @@ jobs:
           elif [[ -n "${{ github.event.inputs.version }}" ]]; then
             VER="${{ github.event.inputs.version }}"
           else
-            VER="0.11.5"
+            VER="0.12.0"
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
 
@@ -106,7 +106,8 @@ jobs:
           if-no-files-found: error
 
   build-macos-arm64:
-    runs-on: ${{ inputs.macos_runner || 'macos-26' }}
+    # Alternate arm64 images on capacity retries. Respect manual runner selection.
+    runs-on: ${{ inputs.macos_runner || (contains(fromJSON('["2","4","6"]'), github.run_attempt) && 'macos-26' || 'macos-15') }}
     timeout-minutes: 18
     steps:
       - name: Checkout repository
@@ -150,7 +151,7 @@ jobs:
           elif [[ -n "${{ github.event.inputs.version }}" ]]; then
             VER="${{ github.event.inputs.version }}"
           else
-            VER="0.11.5"
+            VER="0.12.0"
           fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
 
@@ -180,7 +181,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
     runs-on: ubuntu-latest
     concurrency:
-      group: release-upload-${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}', inputs.version || '0.11.5') }}
+      group: release-upload-${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}', inputs.version || '0.12.0') }}
       cancel-in-progress: false
     permissions:
       contents: write
@@ -209,7 +210,7 @@ jobs:
           if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" == v* ]]; then
             TAG="${GITHUB_REF_NAME}"
           else
-            TAG="v${INPUT_VERSION:-0.11.5}"
+            TAG="v${INPUT_VERSION:-0.12.0}"
           fi
           if ! gh release view "${TAG}" >/dev/null 2>&1; then
             gh release create "${TAG}" --title "Ascend 机器监控 ${TAG}" --generate-notes \
@@ -222,7 +223,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
     runs-on: ubuntu-latest
     concurrency:
-      group: release-upload-${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}', inputs.version || '0.11.5') }}
+      group: release-upload-${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}', inputs.version || '0.12.0') }}
       cancel-in-progress: false
     permissions:
       contents: write
@@ -251,7 +252,7 @@ jobs:
           if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" == v* ]]; then
             TAG="${GITHUB_REF_NAME}"
           else
-            TAG="v${INPUT_VERSION:-0.11.5}"
+            TAG="v${INPUT_VERSION:-0.12.0}"
           fi
           if ! gh release view "${TAG}" >/dev/null 2>&1; then
             gh release create "${TAG}" --title "Ascend 机器监控 ${TAG}" --generate-notes \
