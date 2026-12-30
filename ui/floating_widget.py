@@ -425,7 +425,7 @@ if IS_WINDOWS:
 
 
 def _win_watch_taskbar(widget):
-    """Observe foreground changes on the Tk message thread while docked."""
+    """Watch for the taskbar rising above the docked capsule on the Tk thread."""
     if not IS_WINDOWS:
         return None
     try:
@@ -437,6 +437,8 @@ def _win_watch_taskbar(widget):
         user32.WindowFromPoint.restype = wintypes.HWND
         user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
         user32.FindWindowW.restype = wintypes.HWND
+        user32.GetDesktopWindow.restype = wintypes.HWND
+        desktop = user32.GetDesktopWindow()
         user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, type(_win_recheck_dock)]
         user32.SetTimer.restype = ctypes.c_size_t
         user32.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
@@ -446,11 +448,21 @@ def _win_watch_taskbar(widget):
             wintypes.LONG, wintypes.DWORD, wintypes.DWORD,
         )
 
+        foreground = 0x0003  # EVENT_SYSTEM_FOREGROUND
+        reorder = 0x8004  # EVENT_OBJECT_REORDER
+
         @event_proc
-        def on_foreground(_hook, _event, window, _obj, _child, _thread, _time):
+        def on_event(_hook, event, window, _obj, _child, _thread, _time):
             # No Tk calls, geometry changes or fullscreen samples from a native callback.
+            if event == reorder:
+                # Explorer often raises the tray just after activation. Catch the
+                # actual Z-order change before the fallback timer, ignoring list
+                # and child-control reorders elsewhere on the desktop.
+                if window == desktop and any(target == hwnd for _, target in _dock_rechecks.values()):
+                    _win_restore_dock_order(user32, hwnd)
+                return
             _win_restore_dock_order(user32, hwnd)
-            # Explorer can promote the taskbar just AFTER the foreground event.
+            # Keep the one-shot fallback for shells that don't report reordering.
             if window and window == user32.FindWindowW("Shell_TrayWnd", None):
                 timer = user32.SetTimer(None, 0, 10, _win_recheck_dock)
                 if timer:
@@ -461,11 +473,17 @@ def _win_watch_taskbar(widget):
             wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
         ]
         user32.SetWinEventHook.restype = wintypes.HANDLE
-        foreground = 0x0003  # EVENT_SYSTEM_FOREGROUND
         flags = 0x0002  # WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
-        handle = user32.SetWinEventHook(foreground, foreground, None, on_foreground, 0, 0, flags)
+        handle = user32.SetWinEventHook(foreground, foreground, None, on_event, 0, 0, flags)
         if handle:
-            def stop(callback=on_foreground):  # Hold a strong reference until unhook.
+            try:
+                order_hook = user32.SetWinEventHook(reorder, reorder, None, on_event, 0, 0, flags)
+            except OSError:
+                order_hook = None  # Keep the foreground callback and timer alive.
+
+            def stop(callback=on_event):  # Hold a strong reference until both hooks are removed.
+                if order_hook:
+                    user32.UnhookWinEvent(order_hook)
                 user32.UnhookWinEvent(handle)
                 for timer, (_, target) in list(_dock_rechecks.items()):
                     if target == hwnd:

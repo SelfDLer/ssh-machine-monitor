@@ -162,7 +162,7 @@ class FloatingWidgetTests(unittest.TestCase):
         user32 = Mock()
         user32.GetAncestor.return_value = 111  # Capsule wrapper HWND
         user32.FindWindowW.return_value = 222  # Shell_TrayWnd
-        user32.SetWinEventHook.return_value = 333
+        user32.SetWinEventHook.side_effect = [333, 0]  # Only the foreground hook is available.
         widget = Mock()
         widget.winfo_id.return_value = 100
 
@@ -176,8 +176,9 @@ class FloatingWidgetTests(unittest.TestCase):
         with patch.object(floating_widget.ctypes, "WinDLL", return_value=user32):
             stop = floating_widget._win_watch_taskbar(widget)
             self.addCleanup(stop)
-            callback = user32.SetWinEventHook.call_args.args[3]
-            self.assertEqual(user32.SetWinEventHook.call_args.args[:2], (3, 3))
+            hooks = user32.SetWinEventHook.call_args_list
+            callback = hooks[0].args[3]
+            self.assertEqual([hook.args[:2] for hook in hooks], [(3, 3), (0x8004, 0x8004)])
             for visible, cover in ((False, 222), (True, 111), (True, 555)):
                 user32.IsWindowVisible.return_value = visible
                 user32.GetAncestor.return_value = cover
@@ -211,6 +212,36 @@ class FloatingWidgetTests(unittest.TestCase):
             user32.UnhookWinEvent.assert_called_once_with(333)
             recheck(None, 0, 1234, 0)
             self.assertEqual(user32.SetWindowPos.call_count, 2)
+
+    @unittest.skipUnless(floating_widget.IS_WINDOWS, "Win32 dock ordering")
+    def test_desktop_reorder_repairs_delayed_taskbar_occlusion_before_timer(self):
+        user32 = Mock()
+        user32.GetDesktopWindow.return_value = 10
+        user32.GetAncestor.return_value = 111  # Capsule
+        user32.FindWindowW.return_value = 222  # Shell_TrayWnd
+        user32.SetWinEventHook.side_effect = [333, 444]
+        user32.SetTimer.return_value = 555
+        with patch.object(floating_widget.ctypes, "WinDLL", return_value=user32):
+            stop = floating_widget._win_watch_taskbar(Mock())
+            self.addCleanup(stop)
+            foreground, reorder = (hook.args[3] for hook in user32.SetWinEventHook.call_args_list)
+            reorder(444, 0x8004, 10, 0, 0, 0, 0)
+            user32.WindowFromPoint.assert_not_called()
+
+            foreground(333, 3, 222, 0, 0, 0, 0)
+            user32.GetAncestor.return_value = 222  # Explorer raises the tray after activation.
+            reorder(444, 0x8004, 999, 0, 0, 0, 0)
+            user32.SetWindowPos.assert_not_called()
+            reorder(444, 0x8004, 10, 0, 0, 0, 0)
+            user32.SetWindowPos.assert_called_once()
+
+            user32.GetAncestor.return_value = 111
+            user32.SetTimer.call_args.args[3](None, 0, 555, 0)
+            user32.GetAncestor.return_value = 222
+            reorder(444, 0x8004, 10, 0, 0, 0, 0)
+            user32.SetWindowPos.assert_called_once()
+            self.doCleanups()
+            self.assertCountEqual([hook.args[0] for hook in user32.UnhookWinEvent.call_args_list], [333, 444])
 
     @unittest.skipUnless(floating_widget.IS_WINDOWS, "Win32 dock lifecycle")
     def test_dock_hook_lifetime_and_timer_fallback(self):
