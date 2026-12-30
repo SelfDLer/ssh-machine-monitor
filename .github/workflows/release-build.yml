@@ -78,11 +78,15 @@ jobs:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
           APP_NAME="MachineMonitor-v${VERSION}"
+          VER_FILE="${RUNNER_TEMP}/version_info_${VERSION}.txt"
+          python scripts/gen_version_info.py --version "${VERSION}" --filename "${APP_NAME}.exe" --output "${VER_FILE}"
           python -m PyInstaller \
             --noconfirm \
             --clean \
+            --noupx \
             --onefile \
             --windowed \
+            --version-file "${VER_FILE}" \
             --hidden-import cryptography.hazmat.primitives.asymmetric.ed25519 \
             --distpath dist/release \
             --name "${APP_NAME}" \

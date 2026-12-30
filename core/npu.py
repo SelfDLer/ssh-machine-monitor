@@ -6,7 +6,6 @@ import shlex
 import socket
 import time
 import uuid
-import zlib
 import paramiko
 
 MTU_SAFE_CMD_LIMIT = 850
@@ -330,13 +329,11 @@ print(json.dumps(result))
 def read_process_details(transport, script):
     # Retry only read-only queries on a still authenticated transport.
     # Never retry sudo authentication or deterministic command failures here.
-    if len(script) > 1024:
-        payload = base64.b64encode(zlib.compress(script.encode("utf-8"), 9)).decode("ascii")
-        cmd = "python3 -c " + shlex.quote(
-            f"import base64,zlib;exec(zlib.decompress(base64.b64decode('{payload}')).decode())"
-        )
-    else:
-        cmd = "python3 -c " + shlex.quote(script)
+    compact = "\n".join(
+        line for line in script.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    )
+    cmd = "python3 -c " + shlex.quote(compact or script)
     for attempt in range(2):
         try:
             return execute(transport, cmd, timeout=20, label="进程目录采集")
