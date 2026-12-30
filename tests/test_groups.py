@@ -243,6 +243,11 @@ class GroupMonitorTests(unittest.TestCase):
             combo = app.group_selector
             with patch.object(combo, "winfo_containing", return_value=combo):
                 self.assertIsNone(app._on_mousewheel(types.SimpleNamespace(widget=combo, x_root=10, y_root=10, delta=-120)))
+
+            # #16: Moving a machine out of the active group via set_groups_dialog closes its pooled SSH session.
+            import inspect
+            assign_src = inspect.getsource(app.set_groups_dialog)
+            self.assertIn("self._close_session(ident)", assign_src)
         finally:
             root.destroy()
             gc.collect()

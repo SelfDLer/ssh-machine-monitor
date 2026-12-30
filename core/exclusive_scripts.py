@@ -403,11 +403,22 @@ ak_existed, ak_mode, ak_data, ak_sha = read_key_file(ak_path)
 ak2_existed, ak2_mode, ak2_data, ak2_sha = read_key_file(ak2_path)
 
 backup_root_existed = os.path.exists(backup_root)
+user_dir_existed = os.path.exists(user_backup_dir)
+if user_dir_existed:
+    if not os.path.isdir(user_backup_dir):
+        sys.stderr.write(f"远端备份路径不是目录: {user_backup_dir}\n")
+        sys.exit(8)
+    if os.listdir(user_backup_dir):
+        sys.stderr.write(
+            f"远端备份子目录已存在且非空（{user_backup_dir}），为避免影响已有文件或权限，请更换专用备份目录\n"
+        )
+        sys.exit(8)
 os.makedirs(backup_root, mode=0o700, exist_ok=True)
 if not backup_root_existed:
     os.chmod(backup_root, 0o700)
 os.makedirs(user_backup_dir, mode=0o700, exist_ok=True)
-os.chmod(user_backup_dir, 0o700)
+if not user_dir_existed:
+    os.chmod(user_backup_dir, 0o700)
 
 def write_atomic(path, raw_bytes, mode):
     tmp = f"{path}.tmp.{os.getpid()}"
@@ -503,7 +514,7 @@ print(json.dumps(result, ensure_ascii=False))
 
 def build_cleanup_staged_backup_command(target_user, backup_dir):
     script = r"""
-import json, os, shutil, sys
+import json, os, sys
 
 target_user = TARGET_USER
 backup_root = BACKUP_DIR
@@ -522,8 +533,21 @@ if meta.get("state") != "staged":
     print(json.dumps({"cleaned": False, "reason": "not_staged"}))
     sys.exit(0)
 
-shutil.rmtree(user_backup_dir)
-print(json.dumps({"cleaned": True}))
+for name in ("authorized_keys.bak", "authorized_keys2.bak", "backup_meta.json", "restore.sh"):
+    candidate = os.path.join(user_backup_dir, name)
+    if os.path.exists(candidate):
+        os.unlink(candidate)
+removed_dir = False
+try:
+    os.rmdir(user_backup_dir)
+    removed_dir = True
+except OSError:
+    pass
+try:
+    os.rmdir(backup_root)
+except OSError:
+    pass
+print(json.dumps({"cleaned": True, "removed_dir": removed_dir}))
 """.replace("TARGET_USER", repr(target_user)).replace("BACKUP_DIR", repr(backup_dir))
     return "python3 -c " + shlex.quote(script)
 
@@ -1007,12 +1031,15 @@ for pid, cmdline in candidates.items():
         continue
     targets[pid] = (cmdline, starttime_map.get(pid))
 
+failed_kicks = []
 for pid, (cmdline, _) in targets.items():
     try:
         os.kill(pid, signal.SIGTERM)
         kicked.append({"pid": pid, "cmdline": cmdline, "signal": "SIGTERM"})
-    except (ProcessLookupError, PermissionError):
+    except ProcessLookupError:
         pass
+    except OSError as exc:
+        failed_kicks.append({"pid": pid, "cmdline": cmdline, "error": str(exc)})
 
 if targets:
     deadline = time.monotonic() + 0.8
@@ -1033,13 +1060,16 @@ if targets:
                     if item["pid"] == pid:
                         item["signal"] = "SIGKILL"
                         break
-            except OSError:
+            except ProcessLookupError:
                 pass
+            except OSError as exc:
+                failed_kicks.append({"pid": pid, "cmdline": cmdline, "error": str(exc)})
 
 print(json.dumps({
-    "ok": True,
+    "ok": not failed_kicks,
     "kicked": kicked,
     "kept_same_ip": kept_same_ip,
+    "failed_kicks": failed_kicks,
 }, ensure_ascii=False))
 """.replace("KEEP_SAME_IP", repr(bool(keep_same_ip)))
     return "python3 -c " + shlex.quote(script)

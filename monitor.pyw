@@ -501,7 +501,16 @@ class Monitor(
             self.insert(row)
         return has_missed_schedules
 
-    def on_close(self):
+    def on_close(self, force=False):
+        if not force and (getattr(self, "action_busy", False) or getattr(self, "_auto_restore_running", False)):
+            self._show_main_window()
+            messagebox.showwarning(
+                "操作进行中，暂不可退出",
+                "当前正在执行独占锁定、恢复解锁或批量远程操作。\n"
+                "为防止中断正在进行的密码/密钥变更或自动回滚，请等待当前操作完成后再退出程序。",
+                parent=self.root,
+            )
+            return False
         self._closing = True
         if getattr(self, "_proc_sash_after_id", None):
             try:
@@ -520,6 +529,7 @@ class Monitor(
         self._close_all_sessions()
         audit_log.write("系统", "正常关闭程序并释放全部 SSH 长连接")
         self.root.destroy()
+        return True
 
     def center_window(self, window, width, height, parent=None, fit_content=False):
         window.update_idletasks()
@@ -977,8 +987,12 @@ class Monitor(
                         else:
                             outcome = exclusive.restore_machine(row_snapshot)
                     if outcome.get("verified") is False:
-                        raise RuntimeError(
-                            f"原密码登录验证未通过（{outcome.get('verify_error') or '验证失败'}），已保留本地独占备份与临时私钥"
+                        raise exclusive.RestoreVerificationError(
+                            f"原密码登录验证未通过（{outcome.get('verify_error') or '验证失败'}），已保留本地独占备份与临时私钥",
+                            remote=outcome.get("remote"),
+                            verify_error=outcome.get("verify_error"),
+                            original_password=outcome.get("original_password", ""),
+                            temp_key_path=outcome.get("temp_key_path"),
                         )
                     done_event = threading.Event()
                     self._auto_restore_queue.put((
@@ -991,6 +1005,9 @@ class Monitor(
                     ))
                     done_event.wait(timeout=15)
                     succeeded += 1
+                except exclusive.RestoreVerificationError as exc:
+                    failed += 1
+                    self._auto_restore_queue.put(("verify_failed", ident, str(exc)))
                 except Exception as exc:
                     failed += 1
                     self._auto_restore_queue.put(("failed", ident, str(exc)))
@@ -999,12 +1016,23 @@ class Monitor(
         threading.Thread(target=auto_worker, args=(jobs,), daemon=True).start()
 
     def _cleanup_unused_temp_key(self, temp_key_path):
-        if not temp_key_path:
+        if not temp_key_path or getattr(self, "_storage_load_failed", False):
             return False
-        still_used = any(
-            (other.get("exclusive") or {}).get("temp_key_path") == temp_key_path
-            for other in self.targets.values()
-        )
+        target_norm = os.path.normcase(os.path.abspath(str(temp_key_path)))
+        still_used = False
+        for other in self.targets.values():
+            info = other.get("exclusive") or {}
+            candidates = (
+                info.get("temp_key_path"),
+                info.get("auth_key_path"),
+                other.get("ssh_key_path"),
+            )
+            for cand in candidates:
+                if cand and os.path.normcase(os.path.abspath(str(cand))) == target_norm:
+                    still_used = True
+                    break
+            if still_used:
+                break
         if not still_used and os.path.isfile(temp_key_path):
             try:
                 os.unlink(temp_key_path)
@@ -1043,6 +1071,25 @@ class Monitor(
                         audit_log.write("定时恢复", f"已清理不再共用的本地临时私钥：{temp_key_path}", target=row["target"])
                     changed = True
                 done_event.set()
+            elif kind == "verify_failed":
+                _, ident, err_text = item
+                row = self.targets.get(ident)
+                if row is not None:
+                    if row.get("exclusive"):
+                        row["exclusive"]["state"] = "restore_unverified"
+                        row["exclusive"]["restore_verify_error"] = err_text
+                    row["auto_restore_failed"] = err_text
+                    row["resource_status"] = (
+                        f"定时恢复已执行远端还原，但原密码验登失败（已停止自动重试并保留本地备份与临时私钥，请人工核实）：{err_text}"
+                    )
+                    audit_log.write(
+                        "定时恢复",
+                        f"远端恢复已执行但原密码验登失败，已停止自动重试并保留备份：{err_text}",
+                        level="ERROR",
+                        target=row["target"],
+                    )
+                    self.persist(include_groups=False)
+                    changed = True
             elif kind == "failed":
                 _, ident, err_text = item
                 row = self.targets.get(ident)
@@ -1095,6 +1142,8 @@ class Monitor(
         for ident, row in self.targets.items():
             info = row.get("exclusive")
             if not info or not info.get("auto_restore_at"):
+                continue
+            if info.get("state") == "restore_unverified":
                 continue
             if row.get("exclusive_busy") or row.get("auto_restore_missed") or row.get("auto_restore_failed"):
                 continue
@@ -1292,7 +1341,7 @@ class Monitor(
         if not matched_proc:
             self.hide_process_details(clear_selection=False)
 
-    def persist(self, raise_on_error=False):
+    def persist(self, raise_on_error=False, include_groups=True):
         if getattr(self, "_storage_load_failed", False):
             backup_hint = (
                 f"\n原配置备份路径：{self._storage_corrupt_backup}"
@@ -1310,13 +1359,19 @@ class Monitor(
         try:
             ordered = sorted(self.targets.values(), key=self.target_sort_key)
             storage.save(ordered)
-            storage.save_groups(self.all_group_names(), self.active_group)
-            return True
         except Exception as exc:
             if raise_on_error:
                 raise
             messagebox.showerror("保存失败", f"本次修改尚未保存到磁盘。\n{exc}")
             return False
+        if include_groups:
+            try:
+                storage.save_groups(self.all_group_names(), self.active_group)
+            except Exception as exc:
+                audit_log.write("系统", f"机器配置已保存，但分组元数据保存失败：{exc}", level="WARN")
+                if not raise_on_error:
+                    messagebox.showwarning("分组保存失败", f"机器配置已保存，但分组列表写入失败：\n{exc}")
+        return True
 
     def insert(self, row):
         self.sequence += 1
@@ -1635,12 +1690,18 @@ class Monitor(
                         except Exception:
                             ssh_transport.close_session_pair(sock, None)
         except paramiko.BadAuthenticationType as exc:
-            status, pause = "认证失败：服务器不支持密码登录，允许方式 " + ", ".join(exc.allowed_types), False
+            status, pause = (
+                "认证失败：服务器不支持密码登录（允许方式 " + ", ".join(exc.allowed_types) + "），已立即暂停以防触发账户锁定",
+                True,
+            )
         except paramiko.AuthenticationException as exc:
             if exclusive._is_auth_timeout_error(exc):
                 status, pause = "连接超时：SSH 认证响应超时（服务器高负载或 PAM 响应缓慢，非密码错误）", False
             else:
-                status, pause = "认证失败：用户名或密码错误，或服务器禁止该账户登录（服务器未提供具体原因）", False
+                status, pause = (
+                    "认证失败：用户名或密码错误，或服务器禁止该账户登录；已立即暂停以防触发账户锁定（请编辑连接或重新连接）",
+                    True,
+                )
         except ConnectionRefusedError:
             status = "连接失败：端口拒绝连接，请检查 SSH 服务及端口"
         except TimeoutError as exc:

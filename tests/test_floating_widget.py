@@ -154,6 +154,18 @@ class FloatingWidgetTests(unittest.TestCase):
                 self.assertEqual(app._floating_last_snapshot["idle"][0]["addr"], "10.0.1.1:22")
                 self.assertGreater(app._floating_pulse_remaining, 0)
 
+                # #9: When previously-idle machine 1 hits 1st/2nd NPU timeout (retaining stale idle snapshot),
+                # floating capsule MUST NOT list it as idle or allow copy_idle_ips to hand it out!
+                app.events.put(("1", "连接成功", None, False, None, "NPU 采集超时（SSH 已连接）：超过 28 秒"))
+                app.tick()
+                self.assertEqual(app.targets["1"]["npu_timeouts"], 1)
+                self.assertEqual(len(app._floating_last_snapshot["idle"]), 0)
+                self.assertTrue(any(it["addr"] == "10.0.1.1:22" and it.get("stale_timeout") for it in app._floating_last_snapshot["abnormal"]))
+                # Recover machine 1 back to healthy idle for the remaining checks.
+                app.events.put(("1", "连接成功", None, False, idle_snap, "采集成功"))
+                app.tick()
+                self.assertEqual(len(app._floating_last_snapshot["idle"]), 1)
+
                 # Machine 2 hits error while machine 1 is idle
                 app.targets["2"]["resources"] = {"devices": [], "processes": [], "raw": "", "warning": "D 状态卡死", "error_kind": "driver_hang"}
                 app.refresh_overview()
@@ -223,6 +235,14 @@ class FloatingWidgetTests(unittest.TestCase):
                 for st in ("idle", "busy", "error", "unknown"):
                     png = tray_icon.render_tray_icon_png(st)
                     self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+
+                # #14: Tray window must NOT use HWND_MESSAGE (so TaskbarCreated broadcasts recover after Explorer restart).
+                import inspect
+                run_code_lines = [
+                    line for line in inspect.getsource(tray_icon.WindowsTrayIcon._run_loop).splitlines()
+                    if not line.lstrip().startswith("#")
+                ]
+                self.assertNotIn("HWND_MESSAGE", "\n".join(run_code_lines))
 
                 # Close floating capsule restores button label and cleans up popup.
                 app.close_floating_widget(restore_main=False, persist=False)

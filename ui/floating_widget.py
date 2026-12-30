@@ -425,8 +425,8 @@ class FloatingWidgetMixin:
             elif action == "toggle_close_to_tray":
                 self._toggle_close_to_tray()
             elif action == "exit":
-                self.on_close()
-                return True
+                if self.on_close():
+                    return True
 
     def _sync_tray_icon(self, snap=None):
         if not self._tray_active():
@@ -845,26 +845,30 @@ class FloatingWidgetMixin:
         for ident, row in scoped:
             values, tag = self.row_status_summary(row)
             is_error, is_locked = self.row_status_flags(row, values=values, tag=tag)
+            npu_timeouts = int(row.get("npu_timeouts", 0) or 0)
+            is_stale_timeout = npu_timeouts > 0
             ip, port, _user = row["target"]
             addr = f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"
+            status_text = f"采集超时（第 {npu_timeouts} 次）" if is_stale_timeout and not is_error else values[0]
             item = {
                 "ident": ident,
                 "ip": ip,
                 "addr": addr,
-                "status": values[0],
+                "status": status_text,
                 "units": values[1],
                 "conn": row.get("display_status") or ("已暂停" if row.get("paused") else "等待连接"),
                 "locked": is_locked,
-                "error": is_error,
+                "error": is_error or is_stale_timeout,
+                "stale_timeout": is_stale_timeout,
                 "tag": tag,
             }
-            if is_error:
+            if is_error or is_stale_timeout:
                 abnormal_items.append(item)
-            if tag == "ok" and not is_error:
+            if tag == "ok" and not is_error and not is_stale_timeout:
                 idle_items.append(item)
-            elif tag == "busy":
+            elif tag == "busy" and not is_stale_timeout:
                 busy_items.append(item)
-            elif tag == "unknown" and not is_error:
+            elif tag == "unknown" and not is_error and not is_stale_timeout:
                 unknown_count += 1
 
         # Unlocked idle machines first, then self-locked idle machines.

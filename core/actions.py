@@ -48,6 +48,7 @@ PROTECTED_EXACT_COMM = {
     "tmux", "tmux: server", "screen", "login", "su", "sudo", "agetty", "getty",
     "cron", "crond", "atd", "rsyslogd", "systemd-journal", "dbus-daemon",
     "dockerd", "containerd", "runc", "crio", "kubelet", "kube-proxy",
+    "docker", "docker-cli", "podman", "nerdctl", "ctr", "crictl", "kubectl",
     "supervisord", "tini", "dumb-init", "s6-svscan", "s6-supervise",
     "npu-smi", "ada", "dmp_daemon", "slogd", "sklogd", "hdcd", "tsdaemon",
     "device_manager", "ascend-dmi", "msnpureport", "drv_daemon",
@@ -67,19 +68,15 @@ NON_LAUNCHER_PYTHON_TOKENS = (
     "airflow", "celery", "mlflow", "tensorboard", "streamlit", "gradio",
     "pytest", "unittest", "code-server", "vscode",
 )
-LAUNCHER_TOKENS = (
+STRICT_LAUNCHER_TOKENS = (
     "torchrun", "torch.distributed.run", "torch.distributed.launch",
-    "deepspeed", "accelerate", "msrun",
-    "vllm", "sglang", "verl", "openrlhf", "llamafactory", "llama_factory",
-    "megatron", "mindspeed", "mindie",
+    "deepspeed", "msrun",
     "raylet", "gcs_server", "ray::", "ray/_private/",
-    "multiprocessing.spawn", "multiprocessing.resource_tracker",
-    "multiprocessing.forkserver", "pt_main_thread",
 )
-MP_CHILD_TOKENS = (
-    "multiprocessing.spawn",
-    "multiprocessing.forkserver",
-    "multiprocessing.resource_tracker",
+FRAMEWORK_LAUNCHER_CMDS = (
+    "accelerate", "vllm", "sglang", "verl", "openrlhf",
+    "llamafactory", "llamafactory-cli", "llama_factory",
+    "megatron", "mindspeed", "mindie",
 )
 RAY_TOKENS = ("ray::", "raylet", "gcs_server", "ray/_private/")
 RAY_SESSION_RE = re.compile(r"(session_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_\d+_\d+)")
@@ -180,12 +177,38 @@ def _python_script_identity(cmdline):
     return tokens[idx]
 
 
+def _matches_framework_launcher(comm, cmdline):
+    low_comm = (comm or "").strip().lower()
+    if low_comm in FRAMEWORK_LAUNCHER_CMDS:
+        return True
+    tokens = (cmdline or "").split()
+    if not tokens:
+        return False
+    first_base = tokens[0].rsplit("/", 1)[-1].lower()
+    if first_base in FRAMEWORK_LAUNCHER_CMDS:
+        return True
+    if is_python_comm(comm, cmdline):
+        script_id = _python_script_identity(cmdline).lower()
+        if script_id.startswith("-m "):
+            mod_root = script_id[3:].split(".", 1)[0]
+            if mod_root in FRAMEWORK_LAUNCHER_CMDS:
+                return True
+        elif script_id and not script_id.startswith("-"):
+            base = script_id.rsplit("/", 1)[-1]
+            stem = base[:-3] if base.endswith(".py") else base
+            if stem in FRAMEWORK_LAUNCHER_CMDS:
+                return True
+    return False
+
+
 def is_workload_launcher(parent_info, child_info):
     low_comm = (parent_info.get("comm") or "").lower()
     low_cmd = (parent_info.get("cmdline") or "").lower()
     if any(tok in low_comm or tok in low_cmd for tok in NON_LAUNCHER_PYTHON_TOKENS):
         return False
-    if any(tok in low_comm or tok in low_cmd for tok in LAUNCHER_TOKENS):
+    if any(tok in low_comm or tok in low_cmd for tok in STRICT_LAUNCHER_TOKENS):
+        return True
+    if _matches_framework_launcher(parent_info.get("comm"), parent_info.get("cmdline")):
         return True
     parent_cwd = parent_info.get("cwd") or ""
     child_cwd = child_info.get("cwd") or ""
@@ -193,9 +216,6 @@ def is_workload_launcher(parent_info, child_info):
             and parent_cwd not in ("/", "/root", "/tmp", "/var", "/etc")
             and is_python_comm(parent_info.get("comm"), parent_info.get("cmdline"))):
         return False
-    child_cmd = (child_info.get("cmdline") or "").lower()
-    if any(tok in child_cmd for tok in MP_CHILD_TOKENS):
-        return True
     parent_script = _python_script_identity(parent_info.get("cmdline"))
     child_script = _python_script_identity(child_info.get("cmdline"))
     if parent_script and child_script and parent_script == child_script and not parent_script.startswith("-c "):
@@ -385,6 +405,9 @@ if ray_sessions:
             continue
         info = get_full_info(pid)
         if info is None or info["is_container_init"] or is_protected(pid, info["comm"], info["cmdline"], own_ancestors):
+            continue
+        low_blob = (info["comm"] + " " + info["cmdline"]).lower()
+        if not any(tok in low_blob for tok in RAY_TOKENS):
             continue
         if (info["ns_pid"], info["uid"], m.group(1)) in ray_sessions:
             plan[pid] = {"starttime": info["starttime"], "role": "launcher", "comm": info["comm"], "depth": -10}

@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from core import npu
 
@@ -335,6 +335,61 @@ class NpuTests(unittest.TestCase):
         # Zero secret leakage anywhere in rendered details.
         for secret in ("ghp_SUPERSECRETTOKEN", "wandb_secret_123", "hf_secret_456", "tok_hidden_999", "sk-secret-cmd", "swan_secret"):
             self.assertNotIn(secret, detail)
+
+    def test_10_execute_times_out_when_exec_command_hangs(self):
+        import threading as _threading
+
+        closed = _threading.Event()
+
+        class HangingChannel:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def settimeout(self, _t):
+                pass
+
+            def exec_command(self, _cmd):
+                closed.wait(timeout=5.0)
+                raise npu.paramiko.SSHException("Channel closed.")
+
+            def close(self):
+                closed.set()
+
+        transport = MagicMock()
+        transport.open_session.return_value = HangingChannel()
+
+        orig_timer = npu.threading.Timer
+        # Use a short 0.15s timer in test so unit tests stay fast while exercising the real abort path.
+        with patch.object(npu.threading, "Timer", side_effect=lambda _sec, fn: orig_timer(0.15, fn)):
+            with self.assertRaises(TimeoutError) as ctx:
+                npu.execute(transport, "echo hi", timeout=1, label="测试启动超时")
+        self.assertTrue(closed.is_set())
+        self.assertIn("SSH 命令启动阶段超时", str(ctx.exception))
+
+    def test_12_cmdline_redacts_quoted_and_spaced_secrets(self):
+        script = npu.build_process_details_script([999])
+        ns = {}
+        # Compile and extract redact_argv / redact_cmd helpers from the remote script cleanly.
+        lines = script.splitlines()
+        helper_src = "\n".join(line for line in lines[:lines.index("def is_secret_key(key):")])
+        exec(helper_src, ns)
+        redacted_argv = ns["redact_argv"]([
+            "python3", "train.py",
+            "--password", "my secret pass",
+            "--token='quoted tok'",
+            "WANDB_API_KEY=wb_space key",
+            "--lr", "1e-4",
+        ])
+        for secret in ("my secret pass", "quoted tok", "wb_space key"):
+            self.assertNotIn(secret, redacted_argv)
+        self.assertIn("--lr 1e-4", redacted_argv)
+        redacted_str = ns["redact_cmd"]('python3 app.py --password "a b c" --api-key \'x y z\' --ok 1')
+        self.assertNotIn("a b c", redacted_str)
+        self.assertNotIn("x y z", redacted_str)
+        self.assertIn("--ok 1", redacted_str)
 
 
 if __name__ == "__main__":

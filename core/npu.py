@@ -4,6 +4,7 @@ import codecs
 import re
 import shlex
 import socket
+import threading
 import time
 import uuid
 import paramiko
@@ -92,7 +93,32 @@ def execute(transport, command, timeout=15, label="远程命令", on_output=None
 
     with transport.open_session(timeout=5) as channel:
         channel.settimeout(timeout)
-        channel.exec_command(wire_command)
+        exec_timed_out = threading.Event()
+
+        def _abort_exec():
+            exec_timed_out.set()
+            try:
+                channel.close()
+            except Exception:
+                pass
+
+        exec_timer = threading.Timer(max(1.0, float(timeout)), _abort_exec)
+        exec_timer.daemon = True
+        exec_timer.start()
+        try:
+            channel.exec_command(wire_command)
+        except Exception as exec_exc:
+            if exec_timed_out.is_set():
+                raise TimeoutError(
+                    f"{label}等待超过 {timeout} 秒；SSH 命令启动阶段超时（远端未响应 exec 请求），远端完成状态未确认。"
+                ) from exec_exc
+            raise
+        finally:
+            exec_timer.cancel()
+        if exec_timed_out.is_set():
+            raise TimeoutError(
+                f"{label}等待超过 {timeout} 秒；SSH 命令启动阶段超时（远端未响应 exec 请求），远端完成状态未确认。"
+            )
         output, errors = bytearray(), bytearray()
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         deadline = time.monotonic() + timeout
@@ -390,7 +416,16 @@ SECRET_ARG_RE = re.compile(
     r"(?i)((?:--?(?:api[-_]?key|token|secret|password|passwd|pwd|auth|hf[-_]?token|"
     r"wandb[-_]?api[-_]?key|swanlab[-_]?api[-_]?key)|"
     r"\b(?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|HF_TOKEN|WANDB_API_KEY|SWANLAB_API_KEY))"
-    r"\s*(?:=|\s+)\s*)([^\s'\";]+)"
+    r"\s*(?:=|\s+)\s*)(?:\"[^\"]*\"|'[^']*'|[^\s'\";]+)"
+)
+SECRET_FLAG_ONLY_RE = re.compile(
+    r"(?i)^--?(?:api[-_]?key|token|secret|password|passwd|pwd|auth|hf[-_]?token|"
+    r"wandb[-_]?api[-_]?key|swanlab[-_]?api[-_]?key)$"
+)
+SECRET_ASSIGN_RE = re.compile(
+    r"(?i)^((?:--?(?:api[-_]?key|token|secret|password|passwd|pwd|auth|hf[-_]?token|"
+    r"wandb[-_]?api[-_]?key|swanlab[-_]?api[-_]?key)|"
+    r"(?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|HF_TOKEN|WANDB_API_KEY|SWANLAB_API_KEY))=).*$"
 )
 DRIVER_NOISE_TOKENS = (
     "ray::", "raylet", "gcs_server", "ray/dashboard", "dashboard.py",
@@ -417,6 +452,26 @@ def redact_cmd(text):
     if not text:
         return ""
     return SECRET_ARG_RE.sub(r"\1[已隐藏]", text)
+
+
+def redact_argv(argv):
+    out = []
+    hide_next = False
+    for part in argv:
+        if hide_next:
+            out.append("[已隐藏]")
+            hide_next = False
+            continue
+        if SECRET_FLAG_ONLY_RE.match(part):
+            out.append(part)
+            hide_next = True
+            continue
+        m_assign = SECRET_ASSIGN_RE.match(part)
+        if m_assign:
+            out.append(m_assign.group(1) + "[已隐藏]")
+            continue
+        out.append(redact_cmd(part))
+    return " ".join(out)
 
 
 def is_secret_key(key):
@@ -489,7 +544,8 @@ def read_stat_fields(pid):
 def read_cmdline(pid, limit=400):
     try:
         raw = open(f"/proc/{pid}/cmdline", "rb").read()
-        return redact_cmd(raw.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip())[:limit]
+        parts = [p.decode("utf-8", errors="replace") for p in raw.split(b"\x00") if p]
+        return redact_argv(parts).strip()[:limit]
     except Exception:
         return ""
 

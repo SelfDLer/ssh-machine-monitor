@@ -106,6 +106,52 @@ class MacOSCompatTests(unittest.TestCase):
             root.destroy()
             gc.collect()
 
+    def test_15_macos_keychain_read_failure_never_generates_or_overwrites_key(self):
+        import types
+
+        storage._POSIX_MASTER_KEY_CACHE = None
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_app_dir = Path(tmpdir) / "MachineMonitor"
+            fake_key = b"\x11" * 32
+            with patch.object(storage, "app_data_dir", return_value=fake_app_dir), \
+                    patch.object(storage, "_read_macos_keychain_key", return_value=fake_key):
+                blob = storage._protect_posix(b"precious-backup", decrypt=False)
+
+            # Case A: Keychain temporarily locked / denied (rc=128 != 44) -> raises KeychainReadError, never writes!
+            storage._POSIX_MASTER_KEY_CACHE = None
+            locked_proc = types.SimpleNamespace(returncode=128, stdout="", stderr="User interaction is not allowed.")
+            with patch.object(storage.sys, "platform", "darwin"), \
+                    patch.object(storage, "app_data_dir", return_value=fake_app_dir), \
+                    patch.object(storage.subprocess, "run", return_value=locked_proc) as run_mock, \
+                    patch.object(storage, "_write_macos_keychain_key") as write_mock:
+                with self.assertRaises(storage.KeychainReadError):
+                    storage._protect_posix(blob, decrypt=True)
+                with self.assertRaises(storage.KeychainReadError):
+                    storage._protect_posix(b"new-data", decrypt=False)
+            write_mock.assert_not_called()
+            self.assertFalse((fake_app_dir / ".master.key").exists())
+            self.assertEqual(run_mock.call_count, 2)
+
+            # Case B: Keychain returns item-not-found (rc=44) during decrypt=True -> NEVER creates new key!
+            storage._POSIX_MASTER_KEY_CACHE = None
+            missing_proc = types.SimpleNamespace(returncode=44, stdout="", stderr="The specified item could not be found in the keychain.")
+            with patch.object(storage.sys, "platform", "darwin"), \
+                    patch.object(storage, "app_data_dir", return_value=fake_app_dir), \
+                    patch.object(storage.subprocess, "run", return_value=missing_proc), \
+                    patch.object(storage, "_write_macos_keychain_key") as write_mock2:
+                with self.assertRaises(storage.KeychainReadError):
+                    storage._protect_posix(blob, decrypt=True)
+            write_mock2.assert_not_called()
+            self.assertFalse((fake_app_dir / ".master.key").exists())
+
+            # Case C: _write_macos_keychain_key must NOT pass -U (no silent overwrite of existing Keychain key).
+            ok_proc = types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            with patch.object(storage.sys, "platform", "darwin"), \
+                    patch.object(storage.subprocess, "run", return_value=ok_proc) as write_run:
+                self.assertTrue(storage._write_macos_keychain_key(fake_key))
+            cmd_args = write_run.call_args.args[0]
+            self.assertNotIn("-U", cmd_args)
+
     def test_smoke_test_initializes_gui_and_storage_cleanly(self):
         module = runpy.run_path(str(Path(__file__).resolve().parent.parent / "monitor.pyw"))
         module["run_smoke_test"]()

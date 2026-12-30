@@ -45,6 +45,17 @@ FORBIDDEN_BACKUP_DIRS = {
 }
 
 
+class RestoreVerificationError(RuntimeError):
+    """Raised when remote restore already succeeded but post-restore login verification failed."""
+
+    def __init__(self, message, remote=None, verify_error=None, original_password="", temp_key_path=None):
+        super().__init__(message)
+        self.remote = remote
+        self.verify_error = verify_error
+        self.original_password = original_password
+        self.temp_key_path = temp_key_path
+
+
 def generate_temp_password(length=18):
     if length < 8:
         raise ValueError("随机密码长度不能小于 8")
@@ -573,6 +584,7 @@ def lock_machine(
                 except paramiko.PasswordRequiredException:
                     pubkey_verified = "passphrase_skipped"
                     log("提示：本机私钥受口令保护，已跳过自动免密验证（新临时密码登录验证已通过）。")
+            backup_record["credentials_active"] = True
         except Exception as apply_or_verify_exc:
             log(f"警告：{stage_desc}（{apply_or_verify_exc}），正在通过原 SSH 通道自动回滚…")
             try:
@@ -611,6 +623,16 @@ def lock_machine(
                 kick_res = json.loads(kick_raw)
                 kicked = kick_res.get("kicked", [])
                 kept_same_ip = kick_res.get("kept_same_ip", [])
+                failed_kicks = kick_res.get("failed_kicks") or []
+                if failed_kicks:
+                    kick_error = "部分 SSH 会话未能终止：" + "; ".join(
+                        f"PID {item.get('pid')} ({item.get('error', '未知错误')})"
+                        for item in failed_kicks
+                    )
+                    log(
+                        f"警告：新公钥与临时密码已生效且验证通过，但{kick_error}；"
+                        "已保留独占锁定状态与新凭据，请留意是否仍有旧会话在线。"
+                    )
             except Exception as kick_exc:
                 kick_error = str(kick_exc)
                 log(
@@ -748,9 +770,13 @@ def restore_machine(row, on_output=None, transport=None):
             f"阶段 3/3：警告 — 远端恢复命令已执行（公钥{ak_msg}{src_note}，密码恢复方式 {res.get('password_method')}{faillock_note}），"
             f"但原密码登录验证失败（{verify_error}）；已保留本地独占记录与临时私钥，请排查后重试恢复。"
         )
-        raise RuntimeError(
+        raise RestoreVerificationError(
             f"远端恢复命令已执行，但原密码登录验证失败（{verify_error}）；"
-            "已保留本地独占备份与临时私钥以防失联，请排查后重试「一键恢复解锁」"
+            "已保留本地独占备份与临时私钥以防失联，请先人工确认后再决定是否重试「一键恢复解锁」",
+            remote=res,
+            verify_error=verify_error,
+            original_password=original_password,
+            temp_key_path=temp_key_path,
         )
     status_line = f"阶段 3/3：恢复完成（公钥{ak_msg}{src_note}，密码恢复方式 {res.get('password_method')}{faillock_note}"
     status_line += "，原密码登录验证通过）" if verified else "）"

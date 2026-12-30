@@ -1494,6 +1494,192 @@ class HighRiskSecurityRegressionTests(unittest.TestCase):
             self.assertIn((norm_fresh, 0o700), chmods2)
             self.assertIn((norm_user2, 0o700), chmods2)
 
+    def test_new1_nonempty_user_dir_blocked_and_cleanup_never_rmtree(self):
+        import builtins
+        import io
+        import types
+
+        with tempfile.TemporaryDirectory() as directory:
+            home_dir = Path(directory) / "home"
+            (home_dir / ".ssh").mkdir(parents=True)
+            (home_dir / ".ssh" / "authorized_keys").write_text(SAMPLE_PUBKEY + "\n", encoding="utf-8")
+
+            # Existing non-empty user_backup_dir without backup_meta.json MUST be rejected by stage script.
+            busy_root = Path(directory) / "busy_root"
+            busy_user = busy_root / "root"
+            busy_user.mkdir(parents=True)
+            keep_file = busy_user / "important_user_data.txt"
+            keep_file.write_text("keep-me", encoding="utf-8")
+
+            real_open = builtins.open
+            fake_pwd = types.ModuleType("pwd")
+            fake_pwd.getpwnam = lambda _u: types.SimpleNamespace(pw_dir=str(home_dir), pw_uid=0, pw_gid=0)
+
+            def fake_open(p, *args, **kwargs):
+                if str(p) == "/etc/shadow":
+                    return io.StringIO("root:$6$salt$hash:19000:0:99999:7:::\n")
+                return real_open(p, *args, **kwargs)
+
+            stage_script = shlex.split(exclusive.build_stage_backup_command("root", str(busy_root)))[2]
+            err_buf = io.StringIO()
+            with patch.dict(sys.modules, {"pwd": fake_pwd}), \
+                    patch("os.geteuid", create=True, return_value=0), \
+                    patch("builtins.open", side_effect=fake_open), \
+                    patch("sys.stderr", err_buf):
+                with self.assertRaises(SystemExit) as ex:
+                    exec(stage_script, {})
+            self.assertEqual(ex.exception.code, 8)
+            self.assertTrue(keep_file.exists())
+
+            # Cleanup script deletes ONLY our 4 known files and NEVER recursively deletes unrelated files!
+            (busy_user / "backup_meta.json").write_text(json.dumps({"state": "staged"}), encoding="utf-8")
+            (busy_user / "authorized_keys.bak").write_text("old", encoding="utf-8")
+            cleanup_script = shlex.split(exclusive.build_cleanup_staged_backup_command("root", str(busy_root)))[2]
+            out_buf = io.StringIO()
+            with patch("os.geteuid", create=True, return_value=0), patch("sys.stdout", out_buf):
+                exec(cleanup_script, {})
+            out = json.loads(out_buf.getvalue())
+            self.assertTrue(out["cleaned"])
+            self.assertFalse(out["removed_dir"])
+            self.assertFalse((busy_user / "backup_meta.json").exists())
+            self.assertFalse((busy_user / "authorized_keys.bak").exists())
+            self.assertTrue(keep_file.exists())
+
+    def test_new2_new3_new4_new5_and_auth_pause_and_busy_exit_guards(self):
+        import time as _time
+        from datetime import datetime, timedelta
+
+        module = runpy.run_path("monitor.pyw")
+        root = module["tk"].Tk()
+        root.withdraw()
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                temp_key = Path(directory) / "shared_temp.key"
+                temp_key.write_text("dummy", encoding="utf-8")
+                with patch.object(storage, "load", return_value=[]), \
+                        patch.object(module["Monitor"], "_sync_sleep_prevention"):
+                    app = module["Monitor"](root)
+
+                # NEW-2: Partial storage load failure MUST disable temp-key cleanup so unloaded hosts keep their key!
+                app._storage_load_failed = True
+                self.assertFalse(app._cleanup_unused_temp_key(str(temp_key)))
+                self.assertTrue(temp_key.exists())
+                app._storage_load_failed = False
+
+                # NEW-4: persist(include_groups=False) saves machines.json independently; groups.json error does not fail machines.json save!
+                with patch.object(storage, "save") as save_m, \
+                        patch.object(storage, "save_groups", side_effect=OSError("groups readonly")) as save_g, \
+                        patch.object(module["messagebox"], "showwarning"):
+                    self.assertTrue(app.persist(raise_on_error=True, include_groups=False))
+                    save_m.assert_called_once()
+                    save_g.assert_not_called()
+                    self.assertTrue(app.persist(raise_on_error=True, include_groups=True))
+                    save_g.assert_called_once()
+
+                # #3 Connection dialog never copies original_password when temp_password is missing in staged state.
+                staged_no_temp = {
+                    "target": ("10.0.0.9", 22, "root"),
+                    "password": "orig-secret-password",
+                    "exclusive": {"state": "staged", "original_password": "orig-secret-password"},
+                }
+                self.assertEqual(app._effective_display_password(staged_no_temp), "")
+
+                # NEW-3 (#4): RestoreVerificationError stops auto-restore immediately (0 auto-retries!).
+                now = datetime.now().astimezone()
+                future_iso = (now + timedelta(hours=1)).isoformat(timespec="seconds")
+                app.persist = Mock(return_value=True)
+                app.insert({
+                    "target": ("10.0.0.8", 22, "root"),
+                    "password": "temp8",
+                    "key": "known",
+                    "due": float("inf"),
+                    "exclusive": {
+                        "state": "locked",
+                        "original_password": "orig8",
+                        "temp_key_path": str(temp_key),
+                        "remote_backup_dir": "/var/backups/test/root",
+                        "auto_restore_at": future_iso,
+                        "auto_restore_cleanup_key": True,
+                    },
+                })
+                with patch.object(
+                    exclusive,
+                    "restore_machine",
+                    side_effect=exclusive.RestoreVerificationError("verify failed after restore"),
+                ) as restore_mock:
+                    app._check_scheduled_restores(now=now + timedelta(hours=2))
+                    deadline = _time.monotonic() + 3.0
+                    while app._auto_restore_running and _time.monotonic() < deadline:
+                        app._drain_auto_restore_events()
+                        _time.sleep(0.02)
+                    app._drain_auto_restore_events()
+                    self.assertEqual(restore_mock.call_count, 1)
+                    self.assertEqual(app.targets["1"]["exclusive"]["state"], "restore_unverified")
+                    self.assertTrue(app.targets["1"].get("auto_restore_failed"))
+                    self.assertTrue(temp_key.exists())
+                    # Subsequent scheduled checks must NOT auto-retry full restore!
+                    app.targets["1"].pop("auto_restore_retry_at", None)
+                    app._check_scheduled_restores(now=now + timedelta(hours=3))
+                    self.assertEqual(restore_mock.call_count, 1)
+
+                # NEW-5: failed_kicks reported by remote kick script populate kick_error while preserving locked state.
+                row_k = {"target": ("10.0.0.7", 22, "root"), "password": "old", "key": "SHA256:k"}
+                sock_k, tr_k = MagicMock(), MagicMock()
+
+                def fake_exec_fk(_t, _cmd, **kwargs):
+                    lbl = kwargs.get("label", "")
+                    if "备份原始凭据" in lbl:
+                        return json.dumps(self._sample_stage_response())
+                    if "替换密钥与密码" in lbl:
+                        return json.dumps({"ok": True, "removed_ak2": False, "kicked": [], "kept_same_ip": []})
+                    return json.dumps({
+                        "ok": False,
+                        "kicked": [],
+                        "kept_same_ip": [],
+                        "failed_kicks": [{"pid": 2001, "error": "Operation not permitted"}],
+                    })
+
+                with patch.object(exclusive, "_open_transport", return_value=(sock_k, tr_k)), \
+                        patch.object(npu, "execute", side_effect=fake_exec_fk), \
+                        patch.object(exclusive, "verify_password_login", return_value=True):
+                    res_fk = exclusive.lock_machine(row_k, "NewTempPass!99", SAMPLE_PUBKEY, kick_others=True)
+                self.assertEqual(res_fk["backup"]["state"], "locked")
+                self.assertIn("2001", res_fk["kick_error"])
+
+                # #11: Definite password AuthenticationException pauses immediately (1 try, no 4x faillock hammer);
+                # PAM auth timeout keeps pause=False for retries.
+                with patch.object(module["socket"], "create_connection"), \
+                        patch.object(module["paramiko"], "Transport") as tr_cls, \
+                        patch.dict(module["Monitor"].probe.__globals__, fingerprint=lambda _k: "known"), \
+                        patch.object(exclusive, "authenticate_transport", side_effect=module["paramiko"].AuthenticationException("Authentication failed.")):
+                    tr_cls.return_value.__enter__.return_value = MagicMock()
+                    app.probe("1", ("10.0.0.8", 22, "root"), "wrong", "known", {"target": ("10.0.0.8", 22, "root"), "password": "wrong", "key": "known"}, 1)
+                ev_fail = app.events.get_nowait()
+                self.assertTrue(ev_fail[3])  # pause == True immediately
+
+                with patch.object(module["socket"], "create_connection"), \
+                        patch.object(module["paramiko"], "Transport") as tr_cls, \
+                        patch.dict(module["Monitor"].probe.__globals__, fingerprint=lambda _k: "known"), \
+                        patch.object(exclusive, "authenticate_transport", side_effect=module["paramiko"].AuthenticationException("Authentication timeout.")):
+                    tr_cls.return_value.__enter__.return_value = MagicMock()
+                    app.probe("1", ("10.0.0.8", 22, "root"), "pw", "known", {"target": ("10.0.0.8", 22, "root"), "password": "pw", "key": "known"}, 1)
+                ev_to = app.events.get_nowait()
+                self.assertFalse(ev_to[3])  # pause == False for PAM timeout
+
+                # #13: Tray exit / on_close blocked while action_busy or _auto_restore_running is True.
+                app.action_busy = True
+                with patch.object(module["messagebox"], "showwarning") as warn_box, \
+                        patch.object(app, "_show_main_window") as show_main:
+                    app._tray_queue.put("exit")
+                    self.assertFalse(app._drain_tray_actions())
+                    warn_box.assert_called_once()
+                    show_main.assert_called_once()
+                    self.assertTrue(root.winfo_exists())
+                app.action_busy = False
+        finally:
+            if root.winfo_exists():
+                root.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

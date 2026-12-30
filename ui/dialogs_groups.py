@@ -143,6 +143,7 @@ class GroupDialogsMixin:
                         row["due"] = min(row.get("due", 0), 0)
                 else:
                     row["due"] = float("inf")
+                    self._close_session(ident)
             self.persist()
             self.persist_groups()
             self.rebuild_table(keep_selection=True)

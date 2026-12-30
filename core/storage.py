@@ -102,6 +102,10 @@ def _protect_windows(data, decrypt=False):
         kernel.LocalFree(result.data)
 
 
+class KeychainReadError(RuntimeError):
+    """Raised when macOS Keychain cannot be read safely (locked/denied/timeout/corrupt)."""
+
+
 def _read_macos_keychain_key():
     if sys.platform != "darwin":
         return None
@@ -114,16 +118,23 @@ def _read_macos_keychain_key():
             text=True,
             timeout=5,
         )
-    except Exception:
-        return None
+    except Exception as exc:
+        raise KeychainReadError(f"读取 macOS 钥匙串主密钥超时或异常：{exc}") from exc
     if proc.returncode != 0:
-        return None
+        err = (proc.stderr or "").strip()
+        if proc.returncode == 44 or "could not be found" in err.lower():
+            return None
+        raise KeychainReadError(
+            f"无法读取 macOS 钥匙串主密钥（可能已锁定或未授权，退出码 {proc.returncode}）：{err or '未知错误'}"
+        )
     secret = (proc.stdout or "").strip()
     try:
         raw = bytes.fromhex(secret)
-        return raw if len(raw) == 32 else None
-    except ValueError:
-        return None
+        if len(raw) != 32:
+            raise ValueError("密钥长度无效")
+        return raw
+    except ValueError as exc:
+        raise KeychainReadError("macOS 钥匙串中的主密钥格式无效或已损坏") from exc
 
 
 def _write_macos_keychain_key(raw_key):
@@ -137,7 +148,6 @@ def _write_macos_keychain_key(raw_key):
                 "-a", _KEYCHAIN_ACCOUNT,
                 "-l", "Ascend Machine Monitor Master Key",
                 "-w", raw_key.hex(),
-                "-U",
             ],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -154,7 +164,7 @@ def _master_key_file():
     return app_data_dir() / ".master.key"
 
 
-def _load_or_create_posix_master_key():
+def _load_or_create_posix_master_key(create=True):
     global _POSIX_MASTER_KEY_CACHE
     if _POSIX_MASTER_KEY_CACHE is not None:
         return _POSIX_MASTER_KEY_CACHE
@@ -171,8 +181,14 @@ def _load_or_create_posix_master_key():
             if len(raw) == 32:
                 _POSIX_MASTER_KEY_CACHE = raw
                 return raw
-        except Exception:
-            pass
+            raise ValueError("密钥长度无效")
+        except Exception as exc:
+            raise KeychainReadError(f"本地主密钥文件已损坏，已阻止覆盖重建：{key_file}（{exc}）") from exc
+
+    if not create:
+        raise KeychainReadError(
+            "未找到用于解密历史凭据的主密钥（macOS 钥匙串与本地密钥文件均不存在），已阻止生成新密钥覆盖原配置"
+        )
 
     raw = os.urandom(32)
     if _write_macos_keychain_key(raw):
@@ -203,7 +219,7 @@ def _load_or_create_posix_master_key():
 def _protect_posix(data, decrypt=False):
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-    key = _load_or_create_posix_master_key()
+    key = _load_or_create_posix_master_key(create=not decrypt)
     aesgcm = AESGCM(key)
     if not decrypt:
         nonce = os.urandom(12)

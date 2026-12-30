@@ -695,6 +695,17 @@ def apply_authorized_keys_change(
                 "替换公钥（同时追加新公钥并移除旧公钥）需要可用的本机配套私钥，以便先验证新公钥可免密登录；"
                 "当前缺少可用私钥，已中止操作以防删除旧公钥后失联"
             )
+        priv_check = validate_private_key_file(verify_new_key_path)
+        if not priv_check.get("ok"):
+            raise RuntimeError(
+                f"替换公钥时提供的本机私钥不可用（{priv_check.get('error') or '无法解析'}），"
+                "无法验证新公钥可免密登录，已中止操作以防删除旧公钥后失联"
+            )
+        priv_identity = (priv_check["key_type"], priv_check["key_blob"])
+        if priv_identity not in add_identity_set:
+            raise RuntimeError(
+                "替换公钥时提供的本机私钥与待添加的新公钥不配对，无法验证新公钥可免密登录，已中止操作以防删除旧公钥后失联"
+            )
 
     log = on_output or (lambda _msg: None)
     target_user = row["target"][2]

@@ -24,8 +24,12 @@ class ConnectionInfoMixin:
 
     def _effective_display_password(self, row):
         info = (row or {}).get("exclusive") or {}
-        if info and info.get("temp_password"):
-            return info["temp_password"]
+        if info:
+            if info.get("temp_password"):
+                return info["temp_password"]
+            if info.get("state") == "locked":
+                return (row or {}).get("password", "")
+            return ""
         return (row or {}).get("password", "")
 
     def _build_connection_info_text(self, rows, reveal_password=False):
@@ -58,15 +62,29 @@ class ConnectionInfoMixin:
             if row.get("groups"):
                 lines.append(f"  所属分组：{self.format_groups(row)}")
 
-            pw_label = "临时密码" if info else "当前密码"
-            effective_pw = self._effective_display_password(row)
-            pw_value = effective_pw if reveal_password else "••••••••（勾选左下角「显示明文密码」查看）"
-            lines.append(f"  {pw_label}：{pw_value}")
-            if info and info.get("state") != "locked":
-                orig_pw = info.get("original_password") or row.get("password", "")
-                if orig_pw and orig_pw != effective_pw:
-                    orig_val = orig_pw if reveal_password else "••••••••（待恢复状态，勾选「显示明文密码」可同时核对）"
+            is_confirmed_locked = bool(info) and (info.get("state") == "locked" or bool(info.get("credentials_active")))
+            if is_confirmed_locked:
+                pw_label = "临时密码"
+                effective_pw = self._effective_display_password(row)
+                pw_value = effective_pw if reveal_password else "••••••••（勾选左下角「显示明文密码」查看）"
+                lines.append(f"  {pw_label}：{pw_value}")
+            elif info:
+                cur_pw = row.get("password", "")
+                temp_pw = info.get("temp_password", "")
+                orig_pw = info.get("original_password", "")
+                cur_val = cur_pw if reveal_password else "••••••••（独占状态待确认，勾选「显示明文密码」核对）"
+                lines.append(f"  当前连接密码：{cur_val}")
+                if temp_pw:
+                    temp_val = temp_pw if reveal_password else "••••••••"
+                    lines.append(f"  独占临时密码：{temp_val}")
+                if orig_pw:
+                    orig_val = orig_pw if reveal_password else "••••••••"
                     lines.append(f"  备份原密码：{orig_val}")
+                if info.get("restore_verify_error"):
+                    lines.append(f"  恢复验登异常：{info['restore_verify_error']}")
+            else:
+                pw_value = row.get("password", "") if reveal_password else "••••••••（勾选左下角「显示明文密码」查看）"
+                lines.append(f"  当前密码：{pw_value}")
 
             cfg_key = row.get("ssh_key_path", "")
             active_key = self.row_ssh_key_path(row, require_exists=False)
@@ -175,17 +193,55 @@ class ConnectionInfoMixin:
         copy_ip_btn.pack(side="left", padx=(0, 8))
 
         if single:
-            pw_label = "复制临时密码" if rows[0].get("exclusive") else "复制密码"
-            copy_pw_btn = ttk.Button(action_row, text=pw_label)
-            copy_pw_btn.configure(
-                command=lambda: self._copy_to_clipboard(
-                    self._effective_display_password(rows[0]),
-                    parent=dialog,
-                    button=copy_pw_btn,
-                    original_label=pw_label,
-                )
+            single_info = rows[0].get("exclusive") or {}
+            single_confirmed = bool(single_info) and (
+                single_info.get("state") == "locked" or bool(single_info.get("credentials_active"))
             )
-            copy_pw_btn.pack(side="left", padx=(0, 8))
+            if single_confirmed:
+                pw_label = "复制临时密码"
+                copy_pw_btn = ttk.Button(action_row, text=pw_label)
+                copy_pw_btn.configure(
+                    command=lambda: self._copy_to_clipboard(
+                        self._effective_display_password(rows[0]),
+                        parent=dialog,
+                        button=copy_pw_btn,
+                        original_label=pw_label,
+                    )
+                )
+                copy_pw_btn.pack(side="left", padx=(0, 8))
+            elif single_info:
+                temp_pw = single_info.get("temp_password", "")
+                orig_pw = single_info.get("original_password") or rows[0].get("password", "")
+                if temp_pw:
+                    tmp_label = "复制临时密码"
+                    copy_tmp_btn = ttk.Button(action_row, text=tmp_label)
+                    copy_tmp_btn.configure(
+                        command=lambda: self._copy_to_clipboard(
+                            temp_pw, parent=dialog, button=copy_tmp_btn, original_label=tmp_label
+                        )
+                    )
+                    copy_tmp_btn.pack(side="left", padx=(0, 8))
+                if orig_pw and orig_pw != temp_pw:
+                    orig_label = "复制原密码"
+                    copy_orig_btn = ttk.Button(action_row, text=orig_label)
+                    copy_orig_btn.configure(
+                        command=lambda: self._copy_to_clipboard(
+                            orig_pw, parent=dialog, button=copy_orig_btn, original_label=orig_label
+                        )
+                    )
+                    copy_orig_btn.pack(side="left", padx=(0, 8))
+            else:
+                pw_label = "复制密码"
+                copy_pw_btn = ttk.Button(action_row, text=pw_label)
+                copy_pw_btn.configure(
+                    command=lambda: self._copy_to_clipboard(
+                        rows[0].get("password", ""),
+                        parent=dialog,
+                        button=copy_pw_btn,
+                        original_label=pw_label,
+                    )
+                )
+                copy_pw_btn.pack(side="left", padx=(0, 8))
 
         ssh_label = "复制 SSH 命令" if single else "复制全部 SSH 命令"
         copy_ssh_btn = ttk.Button(action_row, text=ssh_label)

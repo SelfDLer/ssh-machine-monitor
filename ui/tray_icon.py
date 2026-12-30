@@ -441,7 +441,8 @@ class WindowsTrayIcon:
                 return 0
         elif msg == WM_TRAY_UPDATE:
             nid = self._build_nid(hwnd)
-            _shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+            if not _shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid)):
+                _shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
             return 0
         elif self._taskbar_created_msg and msg == self._taskbar_created_msg:
             nid = self._build_nid(hwnd)
@@ -476,10 +477,13 @@ class WindowsTrayIcon:
             self._ready.set()
             return
 
+        # Use a hidden top-level window (parent=None, without WS_VISIBLE) instead of
+        # HWND_MESSAGE so Windows delivers the "TaskbarCreated" broadcast when
+        # explorer.exe restarts and the tray icon recovers automatically.
         hwnd = _user32.CreateWindowExW(
             0, self._class_name, "AscendMonitorTray", 0,
             0, 0, 0, 0,
-            HWND_MESSAGE, None, hinst, None,
+            None, None, hinst, None,
         )
         if not hwnd:
             _user32.UnregisterClassW(self._class_name, hinst)

@@ -401,6 +401,20 @@ class SshKeysRemoteWorkflowTests(unittest.TestCase):
                     self.assertIn("缺少可用私钥", str(ctx3.exception))
             open_conn.assert_not_called()
 
+            # Case 3b: Replacing old keys with a MISMATCHED private key (valid keypair, but not matching new_k!) MUST be blocked!
+            other_k = ssh_keys.generate_local_keypair("id_other", ssh_dir=tmpdir, comment="other@pc")
+            with patch.object(exclusive, "_open_transport") as open_conn2:
+                for wrong_priv in (other_k["private_key_path"], old_k["private_key_path"]):
+                    with self.assertRaises(RuntimeError) as ctx3b:
+                        ssh_keys.apply_authorized_keys_change(
+                            row,
+                            add_keys=[new_k["public_key"]],
+                            remove_identities=[(old_k["key_type"], old_k["key_blob"])],
+                            verify_new_key_path=wrong_priv,
+                        )
+                    self.assertIn("不配对", str(ctx3b.exception))
+            open_conn2.assert_not_called()
+
             # Case 4: Pure append (no removals) without verify_new_key_path remains allowed.
             with patch.object(exclusive, "_open_transport", return_value=(Mock(), Mock())), \
                     patch.object(npu, "execute", return_value=json.dumps({
